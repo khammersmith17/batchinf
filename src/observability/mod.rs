@@ -23,12 +23,17 @@ pub enum BatchTrigger {
 ///
 /// Implementations must not panic. Unlike a panic in
 /// [`Predictor::predict_batch`](`crate::Predictor::predict_batch`), which the worker recovers
-/// from, a panic in a hook is not caught and stops the worker.
+/// from, a panic in a hook is not caught and stops the worker: its predictor is reported as
+/// [`PredictorStatus::Dead`](`crate::PredictorStatus::Dead`), and requests queued on it fail.
 #[allow(unused_variables)]
 pub trait BatcherMetrics: Send + Sync + 'static {
-    /// Fires at the point a batch is triggered to fire. Takes in the trigger type, [BatchTrigger].
-    /// This may provide some information that can help tune the batch size and the timeout for a
-    /// batch.
+    /// Fires when a batch is handed to the inference thread. Takes in the trigger type,
+    /// [BatchTrigger]. This may provide some information that can help tune the batch size and
+    /// the timeout for a batch.
+    ///
+    /// A batch that is failed instead of run, because its worker's predictor panicked or died, is
+    /// not reported. If the inference thread is busy with a batch already queued, this fires
+    /// once there is room, which can be a while after the batch filled or timed out.
     ///
     /// `batch_size` is the number of requests accumulated when the batch fired. Requests that
     /// were cancelled while waiting are removed just before inference, so the size reported by
@@ -87,8 +92,14 @@ impl std::fmt::Debug for dyn BatcherMetrics {
     }
 }
 
+/// User defined code that could panic.
+/// Take in a closure that wraps the observability callback and captures a possible panic.
+fn catch_emission_panic<F: Fn() -> ()>(f: F) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f()));
+}
+
 pub(crate) mod emitters {
-    use super::{BatchTrigger, BatcherMetrics, InfBatchMetrics};
+    use super::{BatchTrigger, BatcherMetrics, InfBatchMetrics, catch_emission_panic};
     use std::sync::Arc;
 
     pub(crate) fn emit_batch_start(
@@ -97,7 +108,7 @@ pub(crate) mod emitters {
         size: usize,
     ) {
         if let Some(obs) = obs {
-            obs.on_batch_trigger(size, trigger_type);
+            catch_emission_panic(|| obs.on_batch_trigger(size, trigger_type));
         }
     }
 
@@ -107,7 +118,7 @@ pub(crate) mod emitters {
     ) {
         if let Some(obs) = obs {
             let InfBatchMetrics { size, latency } = metrics;
-            obs.on_batch_complete_ok(size, latency)
+            catch_emission_panic(|| obs.on_batch_complete_ok(size, latency));
         }
     }
 
@@ -117,13 +128,13 @@ pub(crate) mod emitters {
     ) {
         if let Some(obs) = obs {
             let InfBatchMetrics { size, latency } = metrics;
-            obs.on_batch_complete_err(size, latency)
+            catch_emission_panic(|| obs.on_batch_complete_err(size, latency));
         }
     }
 
     pub(crate) fn emit_worker_panic(obs: Option<Arc<dyn BatcherMetrics>>) {
         if let Some(obs) = obs {
-            obs.on_worker_panic();
+            catch_emission_panic(|| obs.on_worker_panic());
         }
     }
 
@@ -133,7 +144,7 @@ pub(crate) mod emitters {
         depth: usize,
     ) {
         if let Some(obs) = obs {
-            obs.on_queue_depth(worker_id, depth);
+            catch_emission_panic(|| obs.on_queue_depth(worker_id, depth));
         }
     }
 }
