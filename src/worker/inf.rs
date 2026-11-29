@@ -1,7 +1,7 @@
 use super::{StartAckSender, buffer::WorkerBuffer, dispatch, panic_guard::PanicGuard};
 use crate::{
     error::StartupError,
-    observability::{BatcherMetrics, InfBatchMetrics, emitters},
+    observability::{BatcherMetrics, InfBatchMetrics, construct_panic_message, emitters},
     predictor::{Predictor, PredictorFactory},
     shutdown::ShutdownSender,
     state::{PredictorStatus, WorkerState},
@@ -30,14 +30,6 @@ pub(super) struct InferenceRunnerArgs<P: Predictor, E> {
     pub(super) ready_tx: StartAckSender<E>,
     pub(super) signal: Arc<Notify>,
     pub(super) predictor_panic_signal: Arc<Notify>,
-}
-
-fn construct_panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("<unable to coerce panic message to string>")
 }
 
 fn backoff_schedule(

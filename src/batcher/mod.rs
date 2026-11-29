@@ -1,6 +1,9 @@
 use crate::{
-    error::BatchinfError, observability::BatcherMetrics, pool::WorkerPool,
-    shutdown::ShutdownWaiter, state::WorkerSnapshot,
+    error::BatchinfError,
+    observability::{BatcherMetrics, emitters},
+    pool::WorkerPool,
+    shutdown::ShutdownWaiter,
+    state::WorkerSnapshot,
 };
 use std::sync::Arc;
 use tokio::{
@@ -269,8 +272,6 @@ where
     }
 
     fn emit_timeout(&self) {
-        if let Some(ref obs) = self.inner.obs {
-            obs.on_request_timeout();
-        }
+        emitters::emit_on_request_timeout(self.inner.obs.clone())
     }
 }

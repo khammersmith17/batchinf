@@ -2547,11 +2547,11 @@ impl BatcherMetrics for PanicOnFirstCompletion {
     }
 }
 
-// A panic on the inference thread outside `predict_batch` (here, in a metrics callback) ends the
-// thread. The worker must then report its predictor as Dead, both so the router stops sending it
-// requests and so `pool_status` tells monitoring the truth.
+// A panic in a metrics callback on the inference thread is caught, so it does not affect inference.
+// `on_batch_complete_ok` runs before the batch's results are sent, so the batch whose callback
+// panicked must still get its results, and the worker keeps serving.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_inference_thread_panic_marks_predictor_dead() {
+async fn test_inference_thread_hook_panic_keeps_worker_serving() {
     let batcher = get_batcher(
         factory(EchoPredictor),
         config_builder(1, 10, 1)
@@ -2562,21 +2562,21 @@ async fn test_inference_thread_panic_marks_predictor_dead() {
     .unwrap();
 
     let result = batcher.predict(1).await;
-    assert!(
-        matches!(result, Err(BatchinfError::InternalError)),
-        "the request whose results were being sent when the thread panicked should fail: {result:?}"
+    assert_eq!(
+        result.unwrap(),
+        1,
+        "the batch whose completion callback panicked should still be served"
     );
-    assert!(
-        wait_for_predictor_status(&batcher, 0, PredictorStatus::Dead, Duration::from_secs(2)).await,
-        "the predictor should be reported Dead once its inference thread is gone, got {:?}",
-        batcher.worker_status(0).unwrap()
+    let snapshot = batcher.worker_status(0).unwrap();
+    assert_eq!(
+        snapshot.predictor_status,
+        PredictorStatus::Alive,
+        "a panicking callback should not take the predictor down: {snapshot:?}"
     );
-    assert!(
-        matches!(
-            batcher.try_predict(2).await,
-            Err(BatchinfError::NoAvailableWorkersError)
-        ),
-        "no request should be routed to a worker whose inference thread is gone"
+    assert_eq!(
+        batcher.predict(2).await.unwrap(),
+        2,
+        "the worker should keep serving"
     );
 }
 
@@ -2593,11 +2593,11 @@ impl BatcherMetrics for PanicOnFirstQueueDepth {
     }
 }
 
-// A panic in a metrics callback on the accumulator task ends that task. The predictor must be
-// reported Dead, and every request on that worker must fail rather than hang: the batch being
-// handed off, and the requests waiting in the request channel, whose receiver the task dropped.
+// A panic in a metrics callback on the accumulator task is caught, so it does not affect batching.
+// The first handoff's `on_queue_depth` call panics; that batch and every request behind it must
+// still be served, and the worker must stay healthy.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_accumulator_hook_panic_fails_queued_requests() {
+async fn test_accumulator_hook_panic_keeps_worker_serving() {
     let batcher = get_batcher(
         factory(EchoPredictor),
         config_builder(1, 10, 1)
@@ -2608,82 +2608,30 @@ async fn test_accumulator_hook_panic_fails_queued_requests() {
     .await
     .unwrap();
 
-    // The first request's handoff panics. The rest are either already in the request channel by
-    // then, or are sent after the predictor is Dead and rejected.
     let handles: Vec<_> = (0..5u64)
-        .map(|i| {
-            let b = batcher.clone();
-            tokio::spawn(async move { b.predict(i).await })
-        })
-        .collect();
-    let results = tokio::time::timeout(Duration::from_secs(2), join(handles))
-        .await
-        .expect("no request should hang after the accumulator panicked");
-    assert!(
-        results.iter().all(|r| matches!(
-            r,
-            Err(BatchinfError::InternalError | BatchinfError::NoAvailableWorkersError)
-        )),
-        "every request should fail once the accumulator is gone: {results:?}"
-    );
-
-    assert!(
-        wait_for_predictor_status(&batcher, 0, PredictorStatus::Dead, Duration::from_secs(2)).await,
-        "the predictor should be reported Dead once its accumulator is gone, got {:?}",
-        batcher.worker_status(0).unwrap()
-    );
-    assert!(
-        matches!(
-            batcher.try_predict(9).await,
-            Err(BatchinfError::NoAvailableWorkersError)
-        ),
-        "no request should be routed to a worker whose accumulator is gone"
-    );
-}
-
-// With several workers, a metrics callback panicking on one worker's accumulator takes only that
-// worker out of the pool. The others serve every request after it.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_accumulator_hook_panic_other_workers_serve() {
-    let batcher = get_batcher(
-        factory(EchoPredictor),
-        config_builder(1, 10, 2)
-            .queue_size(NonZeroU32::new(32).unwrap())
-            .metrics(Arc::new(PanicOnFirstQueueDepth::default()))
-            .build(),
-    )
-    .await
-    .unwrap();
-
-    let first = batcher.predict(0).await;
-    assert!(
-        matches!(first, Err(BatchinfError::InternalError)),
-        "the request whose handoff panicked should fail: {first:?}"
-    );
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let dead = loop {
-        let dead: Vec<usize> = (0..2)
-            .filter(|i| {
-                batcher.worker_status(*i).unwrap().predictor_status == PredictorStatus::Dead
-            })
-            .collect();
-        if !dead.is_empty() || Instant::now() >= deadline {
-            break dead;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    };
-    assert_eq!(dead.len(), 1, "exactly one worker should be Dead: {dead:?}");
-
-    let handles: Vec<_> = (1..=20u64)
         .map(|i| {
             let b = batcher.clone();
             tokio::spawn(async move { (i, b.predict(i).await) })
         })
         .collect();
-    let results = join(handles).await;
+    let results = tokio::time::timeout(Duration::from_secs(2), join(handles))
+        .await
+        .expect("no request should hang after a callback panicked");
     assert!(
         results.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
-        "the healthy worker should serve every request: {results:?}"
+        "every request should be served after a callback panicked: {results:?}"
+    );
+
+    let snapshot = batcher.worker_status(0).unwrap();
+    assert_eq!(
+        (snapshot.worker_status, snapshot.predictor_status),
+        (WorkerStatus::Waiting, PredictorStatus::Alive),
+        "a panicking callback should not take the worker down: {snapshot:?}"
+    );
+    assert_eq!(
+        batcher.predict(9).await.unwrap(),
+        9,
+        "the worker should keep serving"
     );
 }
 
@@ -2844,15 +2792,12 @@ async fn test_panic_fails_only_the_panicking_workers_requests() {
     );
 }
 
-/// Records every queue depth and counts triggers and failed completions. With `panic_on_ok`, panics
-/// in that call (counting from 1) of `on_batch_complete_ok`, on the inference thread.
+/// Records every queue depth and counts triggers and failed completions.
 #[derive(Default)]
 struct QueueMetrics {
     depths: std::sync::Mutex<Vec<usize>>,
     triggers: AtomicU32,
     err_completions: AtomicU32,
-    panic_on_ok: Option<u32>,
-    ok_completions: AtomicU32,
 }
 
 impl QueueMetrics {
@@ -2864,13 +2809,6 @@ impl QueueMetrics {
 impl BatcherMetrics for QueueMetrics {
     fn on_batch_trigger(&self, _batch_size: usize, _trigger: BatchTrigger) {
         self.triggers.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn on_batch_complete_ok(&self, _batch_size: usize, _latency: Duration) {
-        let call = self.ok_completions.fetch_add(1, Ordering::SeqCst) + 1;
-        if self.panic_on_ok == Some(call) {
-            panic!("intentional panic in a metrics callback");
-        }
     }
 
     fn on_batch_complete_err(&self, _batch_size: usize, _latency: Duration) {
@@ -2998,78 +2936,30 @@ async fn test_queue_depth_is_zero_after_a_flush() {
     );
 }
 
-// When the inference thread is gone while the accumulator waits to hand off a batch, the
-// accumulator fails what it holds and stops for good, so it reports an empty queue on the way
-// out. Otherwise the gauge keeps the last backlog forever.
+// When a predictor panics and then cannot be rebuilt, every request waiting on that worker fails
+// promptly, including those in a batch that is still filling, the queue depth ends at 0, and the
+// worker ends Crashed with a Dead predictor.
 //
-// Batch size 1: request 1 runs (100ms), request 2 fills the job slot, request 3 blocks in
-// `reserve`, and the last two wait in the request channel, so the handoff of request 3 reports a
-// backlog of 2. Request 1's completion callback then panics, which ends the inference thread.
+// Timeline (ms), batch size 4, batch timeout 10s: batch A (sent at 0) runs until ~200 and succeeds.
+// Batch B (20) fills the job slot, and batch C (40) blocks in `reserve`. Two requests D (60) wait in
+// the request channel. At ~200 B starts running and C is sent, so the accumulator reports the
+// backlog of 2, then takes both D requests into a batch that is far from full. At ~400 B panics,
+// and every rebuild attempt fails, so the inference thread exits.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_queue_depth_is_zero_after_inference_thread_dies() {
-    let metrics = Arc::new(QueueMetrics {
-        panic_on_ok: Some(1),
-        ..QueueMetrics::default()
-    });
-    let marker = Arc::new(());
+async fn test_failed_rebuild_fails_waiting_requests_and_crashes_worker() {
+    let metrics = Arc::new(QueueMetrics::default());
+    let calls = Arc::new(AtomicU32::new(0));
+    let built_once = AtomicBool::new(false);
     let batcher = get_batcher(
-        factory_slow_marked(Arc::clone(&marker), Duration::from_millis(100)),
-        config_builder(1, 10, 1)
-            .queue_size(NonZeroU32::new(8).unwrap())
-            .metrics(metrics.clone())
-            .build(),
-    )
-    .await
-    .unwrap();
-
-    let handles: Vec<_> = (0..5u64)
-        .map(|i| {
-            let b = batcher.clone();
-            tokio::spawn(async move { b.predict(i).await })
-        })
-        .collect();
-    let results = tokio::time::timeout(Duration::from_secs(2), join(handles))
-        .await
-        .expect("no request should hang after the inference thread died");
-    assert!(
-        results
-            .iter()
-            .all(|r| matches!(r, Err(BatchinfError::InternalError))),
-        "every request should fail with InternalError: {results:?}"
-    );
-
-    let depths = metrics.depths();
-    assert!(
-        depths.iter().any(|d| *d > 0),
-        "a backlog should have been reported before the thread died: {depths:?}"
-    );
-    assert_eq!(
-        depths.last(),
-        Some(&0),
-        "the queue depth should be reported as 0 once the worker stops: {depths:?}"
-    );
-}
-
-// When the inference thread dies while the accumulator is still filling a batch, the accumulator
-// is woken by the closed job channel rather than at a handoff. It must end up the same way as the
-// handoff path: the waiting requests fail straight away, the queue depth is reported as 0, and
-// the worker is marked Crashed.
-//
-// Timeline (ms), batch size 4, batch timeout 10s, 100ms per batch: batch A (sent at 0) runs until
-// ~100. Batch B (20) fills the job slot, and batch C (40) blocks in `reserve`. Two requests D (60)
-// wait in the request channel. At ~100 A succeeds, B starts running and C is sent, so the
-// accumulator reports the backlog of 2, then takes both D requests into a batch that is far from
-// full. At ~200 B's completion callback panics, which ends the inference thread while the
-// accumulator waits on that batch.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_inference_thread_death_while_accumulating_fails_batch_and_crashes_worker() {
-    let metrics = Arc::new(QueueMetrics {
-        panic_on_ok: Some(2),
-        ..QueueMetrics::default()
-    });
-    let marker = Arc::new(());
-    let batcher = get_batcher(
-        factory_slow_marked(Arc::clone(&marker), Duration::from_millis(100)),
+        Arc::new(move |_worker_id| {
+            if built_once.swap(true, Ordering::SeqCst) {
+                return Err(TestError);
+            }
+            Ok(PanicOnSecondBatch {
+                calls: Arc::clone(&calls),
+                delay: Duration::from_millis(200),
+            })
+        }),
         config_builder(4, 10_000, 1)
             .queue_size(NonZeroU32::new(16).unwrap())
             .metrics(metrics.clone())
@@ -3095,7 +2985,7 @@ async fn test_inference_thread_death_while_accumulating_fails_batch_and_crashes_
     tokio::time::sleep(gap).await;
     let d = send(30..32);
 
-    // Well within the 10s batch timeout, so D must fail because the thread died, not time out.
+    // Well within the 10s batch timeout, so D must fail because of the panic, not time out.
     let (a, rest) = tokio::time::timeout(Duration::from_secs(2), async {
         let a = join(a).await;
         let mut rest = join(b).await;
@@ -3104,7 +2994,7 @@ async fn test_inference_thread_death_while_accumulating_fails_batch_and_crashes_
         (a, rest)
     })
     .await
-    .expect("requests waiting on a dead inference thread should fail promptly");
+    .expect("requests waiting on a predictor that panicked should fail promptly");
     assert!(
         a.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
         "batch A completed before the panic and should be served: {a:?}"
@@ -3118,7 +3008,7 @@ async fn test_inference_thread_death_while_accumulating_fails_batch_and_crashes_
     let depths = metrics.depths();
     assert!(
         depths.contains(&2),
-        "the backlog of 2 should have been reported before the thread died: {depths:?}"
+        "the backlog of 2 should have been reported before the panic: {depths:?}"
     );
     assert_eq!(
         depths.last(),
@@ -3146,19 +3036,6 @@ async fn test_inference_thread_death_while_accumulating_fails_batch_and_crashes_
         ),
         "no request should be routed to the dead worker"
     );
-}
-
-/// Factory for [`SlowMarkedPredictor`]s that share `marker` and sleep `delay` per batch.
-fn factory_slow_marked(
-    marker: Arc<()>,
-    delay: Duration,
-) -> Arc<dyn Fn(u8) -> Result<SlowMarkedPredictor, TestError> + Send + Sync> {
-    Arc::new(move |_worker_id| {
-        Ok(SlowMarkedPredictor {
-            _marker: Arc::clone(&marker),
-            delay,
-        })
-    })
 }
 
 // A worker whose predictor died exits its inference thread early. The shutdown waiter must still
@@ -3224,92 +3101,6 @@ fn test_inference_error_exposes_predictor_error_as_source() {
         .source()
         .expect("the predictor's error should be the source");
     assert_eq!(source.to_string(), "test error");
-}
-
-/// Panics in the first `on_queue_depth` call made after `rebuilding` is set. That call runs on
-/// the accumulator task.
-struct PanicOnQueueDepthDuringRebuild {
-    rebuilding: Arc<AtomicBool>,
-    panicked: AtomicBool,
-}
-
-impl BatcherMetrics for PanicOnQueueDepthDuringRebuild {
-    fn on_queue_depth(&self, _worker_id: u8, _queue_depth: usize) {
-        if self.rebuilding.load(Ordering::SeqCst) && !self.panicked.swap(true, Ordering::SeqCst) {
-            panic!("intentional panic in a metrics callback");
-        }
-    }
-}
-
-// A predictor marked Dead stays Dead. Here the accumulator's panic guard marks it Dead while the
-// inference thread is rebuilding it. When the rebuild then succeeds, the inference thread must not
-// report the predictor Alive again: the accumulator is gone, so the worker can never serve.
-//
-// Timeline (ms): request 1's batch times out at 100, and predict_batch panics at ~180. The rebuild
-// marks `rebuilding`, then takes 500ms. Request 2 (sent at 130, while the predictor is alive) has
-// its batch timer fire at ~230, during the rebuild, so the accumulator fails it and reports the
-// queue depth, and that callback panics. The rebuild finishes at ~680.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_rebuild_does_not_revive_a_dead_predictor() {
-    let rebuilding = Arc::new(AtomicBool::new(false));
-    let rebuilt = Arc::new(AtomicBool::new(false));
-    let factory_rebuilding = Arc::clone(&rebuilding);
-    let factory_rebuilt = Arc::clone(&rebuilt);
-    let has_panicked = Arc::new(AtomicBool::new(false));
-    let built_once = AtomicBool::new(false);
-    let batcher = get_batcher(
-        Arc::new(move |_worker_id| {
-            if built_once.swap(true, Ordering::SeqCst) {
-                factory_rebuilding.store(true, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(500));
-                factory_rebuilt.store(true, Ordering::SeqCst);
-            }
-            Ok::<_, TestError>(SlowPanicOncePredictor {
-                has_panicked: Arc::clone(&has_panicked),
-                delay: Duration::from_millis(80),
-            })
-        }),
-        config_builder(8, 100, 1)
-            .metrics(Arc::new(PanicOnQueueDepthDuringRebuild {
-                rebuilding: Arc::clone(&rebuilding),
-                panicked: AtomicBool::new(false),
-            }))
-            .build(),
-    )
-    .await
-    .unwrap();
-
-    let b = batcher.clone();
-    let first = tokio::spawn(async move { b.predict(1).await });
-    tokio::time::sleep(Duration::from_millis(130)).await;
-    let second = batcher.predict(2).await;
-    assert!(
-        matches!(first.await.unwrap(), Err(BatchinfError::InternalError)),
-        "the batch that panicked should fail with InternalError"
-    );
-    assert!(
-        matches!(second, Err(BatchinfError::InternalError)),
-        "the batch that timed out during the rebuild should fail with InternalError: {second:?}"
-    );
-
-    // Wait for the rebuild to succeed, then give the inference thread time to record it.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !rebuilt.load(Ordering::SeqCst) && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(
-        rebuilt.load(Ordering::SeqCst),
-        "the rebuild should have finished"
-    );
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let snapshot = batcher.worker_status(0).unwrap();
-    assert_eq!(
-        snapshot.predictor_status,
-        PredictorStatus::Dead,
-        "a successful rebuild should not report a predictor Alive after its accumulator died: \
-         {snapshot:?}"
-    );
 }
 
 // A worker whose predictor dies is reported Crashed once its inference thread is gone, even when
