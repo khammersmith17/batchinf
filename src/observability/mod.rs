@@ -20,11 +20,6 @@ pub enum BatchTrigger {
 /// worker's inference thread. Implementations must be cheap and must not block: record into
 /// atomics or a lock-free metrics registry, or forward to a channel, and do expensive work such
 /// as network export elsewhere. A slow hook delays batches and reduces throughput.
-///
-/// Implementations must not panic. Unlike a panic in
-/// [`Predictor::predict_batch`](`crate::Predictor::predict_batch`), which the worker recovers
-/// from, a panic in a hook is not caught and stops the worker: its predictor is reported as
-/// [`PredictorStatus::Dead`](`crate::PredictorStatus::Dead`), and requests queued on it fail.
 #[allow(unused_variables)]
 pub trait BatcherMetrics: Send + Sync + 'static {
     /// Fires when a batch is handed to the inference thread. Takes in the trigger type,

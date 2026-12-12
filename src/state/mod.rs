@@ -78,7 +78,7 @@ mod predictor_codes {
     pub(super) const ALIVE: u8 = 0_u8;
     // Predictor crashed but is being rebuilt.
     pub(super) const REBUILDING: u8 = 1_u8;
-    // The predictor could not be built or rebuilt, or a metrics callback panicked, and the
+    // The predictor could not be built or rebuilt and the
     // worker no longer services work.
     pub(super) const DEAD: u8 = 2_u8;
 }
@@ -100,7 +100,7 @@ pub enum PredictorStatus {
     /// worker can take them.
     Rebuilding = 1,
     /// This worker will not serve any more requests. Either the factory failed repeatedly, at
-    /// startup or during a rebuild, or a metrics callback panicked on one of the worker's tasks.
+    /// startup or during a rebuild.
     /// Requests already queued on it fail with
     /// [`BatchinfError::InternalError`](`crate::BatchinfError::InternalError`).
     Dead = 2,
