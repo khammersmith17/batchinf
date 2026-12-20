@@ -78,8 +78,7 @@ mod predictor_codes {
     pub(super) const ALIVE: u8 = 0_u8;
     // Predictor crashed but is being rebuilt.
     pub(super) const REBUILDING: u8 = 1_u8;
-    // The predictor could not be built or rebuilt and the
-    // worker no longer services work.
+    // The predictor could not be built or rebuilt, and the worker no longer services work.
     pub(super) const DEAD: u8 = 2_u8;
 }
 

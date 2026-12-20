@@ -2635,6 +2635,57 @@ async fn test_accumulator_hook_panic_keeps_worker_serving() {
     );
 }
 
+/// Counts its `on_request_timeout` calls and panics in every one. That callback runs on the
+/// caller's task.
+#[derive(Default)]
+struct PanicOnRequestTimeout(AtomicU32);
+
+impl BatcherMetrics for PanicOnRequestTimeout {
+    fn on_request_timeout(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("intentional panic in a metrics callback");
+    }
+}
+
+// `on_request_timeout` runs on the caller's task, so a panic in it would unwind through the
+// caller's own future. It must be caught: `predict_with_timeout` still returns `TimeoutError`.
+// The calls run directly on the test task, so an uncaught panic would fail the test.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_request_timeout_hook_panic_does_not_reach_the_caller() {
+    let metrics = Arc::new(PanicOnRequestTimeout::default());
+    let batcher = get_batcher(
+        factory(EchoPredictor),
+        // The batch never fills or times out during the test, so every request times out.
+        config_builder(8, 10_000, 1)
+            .metrics(metrics.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    for i in 0..2u64 {
+        let result = batcher
+            .predict_with_timeout(i, Duration::from_millis(50))
+            .await;
+        assert!(
+            matches!(result, Err(BatchinfError::TimeoutError)),
+            "the caller should get TimeoutError even though the callback panicked: {result:?}"
+        );
+    }
+    assert_eq!(
+        metrics.0.load(Ordering::SeqCst),
+        2,
+        "the callback should have run, and panicked, once per timed out request"
+    );
+
+    let snapshot = batcher.worker_status(0).unwrap();
+    assert_eq!(
+        snapshot.predictor_status,
+        PredictorStatus::Alive,
+        "a panicking caller-side callback should not affect the worker: {snapshot:?}"
+    );
+}
+
 // The fail-fast behavior with batch size 1, where a batch triggers as soon as its first request
 // arrives. Requests waiting behind a panic fail with InternalError, and the worker serves again
 // once the rebuild finishes.

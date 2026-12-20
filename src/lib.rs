@@ -49,7 +49,7 @@
 //! | Level | What is logged |
 //! |---|---|
 //! | `error` | A worker stopped serving: its predictor could not be rebuilt, or its batching task failed. |
-//! | `warn` | [`Predictor::predict_batch`] panicked (with the panic message), a predictor factory call failed (with the error and the delay before the next attempt), or a worker could not start. |
+//! | `warn` | [`Predictor::predict_batch`] panicked (with the panic message), a predictor factory call failed (with the error and the delay before the next attempt), a worker could not start, or a [`BatcherMetrics`] hook panicked (with the hook's name and the panic message). |
 //! | `info` | Worker lifecycle: batching tasks and inference threads starting and exiting, predictors built and rebuilt. |
 //! | `debug` | Per batch: when a batch starts filling and why it fired (full, or timed out). Shutdown cutting a startup or rebuild short. |
 //! | `trace` | Per batch: inference starting and results being returned. |

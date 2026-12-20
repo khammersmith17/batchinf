@@ -190,9 +190,9 @@ fn inference_runner<P: Predictor, E: std::fmt::Debug>(args: InferenceRunnerArgs<
         predictor_panic_signal,
     } = args;
 
-    // Panics in predict_batch are caught below. Anything else that panics on this thread, such as
-    // the metrics callbacks that report a batch's outcome, ends it, and the guard then marks the
-    // predictor Dead.
+    // Panics in predict_batch, the factory and the metrics callbacks are caught where they happen.
+    // Any other panic on this thread is a bug in this crate: it ends the thread, and the guard then
+    // marks the predictor Dead.
     let _panic_guard = PanicGuard::new(worker_state.clone(), Arc::clone(&signal));
 
     let _span = info_span!("batchinf_inference", worker_id).entered();
@@ -326,9 +326,9 @@ fn inference_runner<P: Predictor, E: std::fmt::Debug>(args: InferenceRunnerArgs<
                 // before setting `Alive`, so no batch checked after the rebuild is caught by it.
                 flush_batch(&mut batch_recv);
 
-                // Observability hooks may have panicked during the rebuild.
-                // Errs when the current state is not rebuilding, meaning the worker is dead as a
-                // result of a panic.
+                // Errs when the state is no longer Rebuilding: the accumulator's panic guard marked
+                // the predictor Dead during the rebuild. Only a bug in this crate can cause that,
+                // since the metrics callbacks' panics are caught, so this is a safety net.
                 if worker_state.set_alive_after_rebuild().is_err() {
                     return;
                 }

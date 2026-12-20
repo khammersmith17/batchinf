@@ -20,6 +20,11 @@ pub enum BatchTrigger {
 /// worker's inference thread. Implementations must be cheap and must not block: record into
 /// atomics or a lock-free metrics registry, or forward to a channel, and do expensive work such
 /// as network export elsewhere. A slow hook delays batches and reduces throughput.
+///
+/// A panic in a hook is caught and logged as a warning that names the hook and carries the panic
+/// message. That event is dropped, and the worker and the caller carry on. Hooks should still not
+/// panic: the default panic hook prints every panic to stderr, and in builds with
+/// `panic = "abort"` a panic cannot be caught and aborts the process.
 #[allow(unused_variables)]
 pub trait BatcherMetrics: Send + Sync + 'static {
     /// Fires when a batch is handed to the inference thread. Takes in the trigger type,
