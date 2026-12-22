@@ -202,8 +202,8 @@ async fn worker_loop<P: Predictor + 'static, E: std::fmt::Debug + Send + 'static
     handoff: RunnerHandoff<P, E>,
 ) {
     info!("Starting accumulator");
-    // Register the panic guard.
-    // Panics could occur in the user defined observability callbacks that run on this task.
+    // Metric callbacks are panic safe, but user defined code does run on this thread that may
+    // panic.
     let _panic_guard = PanicGuard::new(worker.state.clone(), Arc::clone(&worker.signal));
     let cap = worker.state.batch_size() as usize;
     let mut next_inf = Instant::now();
@@ -350,7 +350,6 @@ async fn fill_batch<P: Predictor>(
                     worker.state.set_worker_state(WorkerStatus::Exit);
                     return Err(BatchEarlyReturnType::Shutdown);
                 };
-
             }
             _ = &mut timer => {
                 debug!("batch triggered by timeout with {} items", buffer.len());

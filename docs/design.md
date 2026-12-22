@@ -122,7 +122,7 @@ Each worker shares a `WorkerState` between its accumulator, its inference thread
 
 `batch_len` counts requests pulled into the current batch. The batch size is capped at `u32::MAX`, so state bits are never overwritten. `Acquire` and `Release` are used for ordering. Only the accumulator writes the worker status: `set_worker_state` is a load then a store, which is only safe with a single writer.
 
-**Predictor status** — one `AtomicU8`, set by the inference thread: `Alive`, `Rebuilding` or `Dead`. `Rebuilding` describes the state where a `Predictor` panicked and is rebuilding. `Dead` describes the state where the `Predictor` could not be built after retries, or where a metrics hook panicked on either the accumulator or the inference thread (set by `PanicGuard`). Writes are plain stores, so both sides can write it safely.
+**Predictor status** — one `AtomicU8`, set by the inference thread: `Alive`, `Rebuilding` or `Dead`. `Rebuilding` describes the state where a `Predictor` panicked and is rebuilding. `Dead` describes the state where the `Predictor` could not be built after retries. `PanicGuard` also sets it if the accumulator or the inference thread panics outside the places where panics are caught, which only a bug in this crate can cause. Writes are plain stores, except the move from `Rebuilding` back to `Alive`, which is a compare-and-swap so it never overwrites a `Dead`.
 
 ## Accumulator
 
@@ -144,7 +144,7 @@ Each worker runs `worker_loop` as a detached tokio task:
 
 `on_queue_depth` is emitted with the channel backlog just before and just after each hand-off. After a sent batch, the second value is the backlog that built up during the wait. After a flush it is 0, so the gauge does not keep a stale backlog while the predictor rebuilds. When the accumulator returns because the inference thread is gone, it emits 0 as well.
 
-A panic in the observability hooks is observed by `PanicGuard`, which sets the `PredictorStatus` to `Dead` and wakes waiting callers. It does not write the worker status, which only the accumulator writes.
+A panic in an observability hook is caught where the hook is called and logged as a warning; the worker carries on. `PanicGuard` covers any other panic on the accumulator, which only a bug in this crate can cause: it sets the `PredictorStatus` to `Dead` and wakes waiting callers. It does not write the worker status, which only the accumulator writes.
 
 ## Inference thread
 
@@ -161,7 +161,7 @@ Spawned once per worker as `batchinf-inference-worker-{id}`:
     - On a failure the `Predictor` state is set to `Dead`, `notify_waiters` so they can get a `NoAvailableWorkers` error, and exit the loop.
 4. When the job channel closes, exit the loop and shutdown.
 
-Panics outside `predict_batch` are not caught. This is limited to user defined observability hooks, thus the documented contract is that those must not panic. If one does, `PanicGuard` marks the predictor `Dead`, the thread exits, and the accumulator sees the closed job channel and fails what it holds.
+Panics in `predict_batch`, the factory and the observability hooks are all caught. Any other panic on the thread is a bug in this crate: `PanicGuard` marks the predictor `Dead`, the thread exits, and the accumulator sees the closed job channel and fails what it holds. None of this works in builds with `panic = "abort"`, where any panic aborts the process.
 
 ## Failing queued requests
 
@@ -213,7 +213,7 @@ A fixed-size slice and a slot's sender is always valid as `Predictors` are rebui
 **Waiting for room** (`predict`): on `QueueFullError`, a `Notify` waiter is registered before retrying `try_push`, then await it, so a slot freed in between is not missed. 
 On wakeups:
 - `notify_one` is called on every dequeue in all accumulators to notify a caller waiting for capacity.
-- `notify_waiters` when a rebuild finishes to indicate another worker can accept work, and when a worker dies to bubble up a `NoAvailableWorkers` if there are no workers currently available after a failed rebuild or a panic in an observability hook.
+- `notify_waiters` when a rebuild finishes to indicate another worker can accept work, and when a worker dies to bubble up a `NoAvailableWorkers` if there are no workers currently available after a failed rebuild.
 
 ## Startup
 
@@ -248,7 +248,7 @@ pub trait BatcherMetrics: Send + Sync + 'static {
 }
 ```
 
-Hooks run inline — `on_batch_trigger` and `on_queue_depth` on the accumulator task, `on_request_timeout` on the caller's task, the rest on the inference thread — so they must be cheap, non-blocking and must not panic.
+Hooks run inline — `on_batch_trigger` and `on_queue_depth` on the accumulator task, `on_request_timeout` on the caller's task, the rest on the inference thread — so they must be cheap and non-blocking. A panic in a hook is caught and logged as a warning naming the hook, and that event is dropped. Hooks should still not panic: the default panic hook prints every panic to stderr, and `panic = "abort"` builds cannot catch it.
 
 Set with `BatcherConfigBuilder::metrics`. Given it is `Option<Arc<dyn BatcherMetrics>`, it is a no-op when not provided. Also, this leverages the null pointer optimization, given that the `Option<T>` only holds a pointer when `Some`.
 

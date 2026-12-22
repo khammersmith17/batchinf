@@ -8,14 +8,15 @@
 //! rewording a log message does not break them.
 
 use batchinf::{
-    BatcherConfig, BatchinfError, Predictor, PredictorStatus, WorkerStatus, get_batcher,
+    BatcherConfig, BatcherMetrics, BatchinfError, Predictor, PredictorStatus, WorkerStatus,
+    get_batcher,
 };
 use std::{
     collections::BTreeSet,
     num::{NonZeroU8, NonZeroU32},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -380,4 +381,76 @@ async fn test_capacity_batch_with_max_timeout_while_logging() {
         events.iter().all(|e| e.level != Level::ERROR),
         "no errors expected: {events:#?}"
     );
+}
+
+/// Panics once in `on_queue_depth`, on the batching task, and once in `on_batch_complete_ok`, on
+/// the inference thread.
+#[derive(Default)]
+struct PanickingMetrics {
+    queue_depth_panicked: AtomicBool,
+    complete_ok_panicked: AtomicBool,
+}
+
+impl BatcherMetrics for PanickingMetrics {
+    fn on_queue_depth(&self, _worker_id: u8, _queue_depth: usize) {
+        if !self.queue_depth_panicked.swap(true, Ordering::SeqCst) {
+            panic!("queue depth exploded");
+        }
+    }
+
+    fn on_batch_complete_ok(&self, _batch_size: usize, _latency: Duration) {
+        if !self.complete_ok_panicked.swap(true, Ordering::SeqCst) {
+            panic!("completion exploded");
+        }
+    }
+}
+
+// A panic in a metrics callback is caught and logged as a warning that names the callback and
+// carries the panic message, in the span of the worker it happened on. The request is still
+// served.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metrics_callback_panic_is_logged() {
+    let _serial = start().await;
+
+    let batcher = get_batcher(
+        Arc::new(|_worker_id| Ok::<_, LogTestError>(Echo)),
+        BatcherConfig::builder(NonZeroU32::new(1).unwrap(), Duration::from_millis(5))
+            .metrics(Arc::new(PanickingMetrics::default()))
+            .build(),
+    )
+    .await
+    .unwrap();
+    let waiter = batcher.shutdown_waiter();
+
+    assert_eq!(
+        batcher.predict(7).await.unwrap(),
+        7,
+        "a panicking callback should not affect the request"
+    );
+    drop(batcher);
+    tokio::time::timeout(Duration::from_secs(2), waiter.wait())
+        .await
+        .expect("shutdown should complete");
+
+    let events = captured();
+    for (hook, span, message) in [
+        (
+            "on_queue_depth",
+            "batchinf_accumulator",
+            "queue depth exploded",
+        ),
+        (
+            "on_batch_complete_ok",
+            "batchinf_inference",
+            "completion exploded",
+        ),
+    ] {
+        let warning = events
+            .iter()
+            .find(|e| e.level == Level::WARN && e.field("hook") == Some(hook))
+            .unwrap_or_else(|| panic!("no warning for a panic in `{hook}`: {events:#?}"));
+        assert_eq!(warning.field("panic"), Some(message), "{warning:#?}");
+        assert_eq!(warning.span, Some(span), "{warning:#?}");
+        assert_eq!(warning.worker_id, Some(0), "{warning:#?}");
+    }
 }

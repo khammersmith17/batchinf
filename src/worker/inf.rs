@@ -1,7 +1,7 @@
 use super::{StartAckSender, buffer::WorkerBuffer, dispatch, panic_guard::PanicGuard};
 use crate::{
     error::StartupError,
-    observability::{BatcherMetrics, InfBatchMetrics, emitters},
+    observability::{BatcherMetrics, InfBatchMetrics, construct_panic_message, emitters},
     predictor::{Predictor, PredictorFactory},
     shutdown::ShutdownSender,
     state::{PredictorStatus, WorkerState},
@@ -30,14 +30,6 @@ pub(super) struct InferenceRunnerArgs<P: Predictor, E> {
     pub(super) ready_tx: StartAckSender<E>,
     pub(super) signal: Arc<Notify>,
     pub(super) predictor_panic_signal: Arc<Notify>,
-}
-
-fn construct_panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("<unable to coerce panic message to string>")
 }
 
 fn backoff_schedule(
@@ -198,9 +190,9 @@ fn inference_runner<P: Predictor, E: std::fmt::Debug>(args: InferenceRunnerArgs<
         predictor_panic_signal,
     } = args;
 
-    // Panics in predict_batch are caught below. Anything else that panics on this thread, such as
-    // the metrics callbacks that report a batch's outcome, ends it, and the guard then marks the
-    // predictor Dead.
+    // Panics in predict_batch, the factory and the metrics callbacks are caught where they happen.
+    // Any other panic on this thread is a bug in this crate: it ends the thread, and the guard then
+    // marks the predictor Dead.
     let _panic_guard = PanicGuard::new(worker_state.clone(), Arc::clone(&signal));
 
     let _span = info_span!("batchinf_inference", worker_id).entered();
@@ -334,9 +326,9 @@ fn inference_runner<P: Predictor, E: std::fmt::Debug>(args: InferenceRunnerArgs<
                 // before setting `Alive`, so no batch checked after the rebuild is caught by it.
                 flush_batch(&mut batch_recv);
 
-                // Observability hooks may have panicked during the rebuild.
-                // Errs when the current state is not rebuilding, meaning the worker is dead as a
-                // result of a panic.
+                // Errs when the state is no longer Rebuilding: the accumulator's panic guard marked
+                // the predictor Dead during the rebuild. Only a bug in this crate can cause that,
+                // since the metrics callbacks' panics are caught, so this is a safety net.
                 if worker_state.set_alive_after_rebuild().is_err() {
                     return;
                 }

@@ -24,7 +24,7 @@ Shutdown is graceful and driven by ownership: dropping the last `Batchinf` handl
 To shut down on `SIGTERM` (on Kubernetes, for example), stop your server on the signal so it drops its handle.
 
 ## Observability
-Observability is a first class citizen through the `BatcherMetrics` trait, where any observability backend can be used to emit system metrics, see the trait methods for more detail. Pass your implementation to `BatcherConfigBuilder::metrics`. Hooks run inline, so they should be cheap and must not panic. If an observability method panics, it will remove the associated worker from the pool: its predictor is reported as `PredictorStatus::Dead`, and requests queued on it fail with `BatchinfError::InternalError`. Other workers in the pool, if `pool_size` > 1, will continue.
+Observability is a first class citizen through the `BatcherMetrics` trait, where any observability backend can be used to emit system metrics, see the trait methods for more detail. Pass your implementation to `BatcherConfigBuilder::metrics`. Hooks run inline, so they should be cheap and should not panic. A panic in a hook is caught and logged as a warning that names the hook; that event is dropped, and the worker carries on. In builds with `panic = "abort"`, a panic cannot be caught and aborts the process.
 
 ## Logging
 The crate emits [`tracing`](https://docs.rs/tracing) events under the `batchinf` target. It does not install a subscriber or read any environment variables itself. It is configurable based on your needs.
@@ -34,7 +34,7 @@ With `tracing-subscriber`'s `EnvFilter`, for example, run with `RUST_LOG=batchin
 | Level | What is logged |
 |---|---|
 | `error` | A worker stopped serving: its predictor could not be rebuilt, or its batching task failed. |
-| `warn` | [`Predictor::predict_batch`] panicked (with the panic message), a predictor factory call failed (with the error and the delay before the next attempt), or a worker could not start. |
+| `warn` | [`Predictor::predict_batch`] panicked (with the panic message), a predictor factory call failed (with the error and the delay before the next attempt), a worker could not start, or a `BatcherMetrics` hook panicked (with the hook's name and the panic message). |
 | `info` | Worker lifecycle: batching tasks and inference threads starting and exiting, predictors built and rebuilt. |
 | `debug` | Per batch: when a batch starts filling and why it fired (full, or timed out). Shutdown cutting a startup or rebuild short. |
 | `trace` | Per batch: inference starting and results being returned. |

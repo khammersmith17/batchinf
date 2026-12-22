@@ -6,8 +6,9 @@ use tracing::error;
 /// Marks a worker's predictor `Dead` if the accumulator task or the inference thread holding it
 /// panics.
 ///
-/// Neither should panic on its own; this covers the user's metrics callbacks, which run inline on
-/// both. Only the predictor status is written. It is a plain store, so either side can write it
+/// Neither should panic: panics in `predict_batch`, the predictor factory and the user's metrics
+/// callbacks are all caught where they happen. This guard covers anything else, which means a bug
+/// in this crate. Only the predictor status is written. It is a plain store, so either side can write it
 /// safely, unlike the worker status, which only the accumulator may write. `Dead` alone stops the
 /// router from sending this worker requests.
 pub(super) struct PanicGuard {
