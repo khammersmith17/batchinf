@@ -29,18 +29,18 @@ type WorkerRefPairs<P> = (
 );
 
 /*
-* Implementation:
-*   User implements the Predictor trait on a model type wrapper, and passes a factory that builds
-*   one predictor per worker.
-*
-* Each worker has two parts:
-* - An accumulator tokio task, which pulls requests from the worker's channel into a batch until
-*   the batch is full or its timeout fires, then hands the batch to the inference thread.
-* - A dedicated OS inference thread, which builds the predictor from the factory, runs
-*   predict_batch on each batch, sends each result back, and rebuilds the predictor after a panic.
-*
-* The caller enqueues the input together with a oneshot::Sender on a worker's channel, chosen by
-* the router in `pool`, and waits on the matching oneshot::Receiver.
+ Implementation:
+   User implements the Predictor trait on a model type wrapper, and passes a factory that builds
+   one predictor per worker.
+
+ Each worker has two parts:
+ - An accumulator tokio task, which pulls requests from the worker's channel into a batch until
+   the batch is full or its timeout fires, then hands the batch to the inference thread.
+ - A dedicated OS inference thread, which builds the predictor from the factory, runs
+   predict_batch on each batch, sends each result back, and rebuilds the predictor after a panic.
+
+ The caller enqueues the input together with a oneshot::Sender on a worker's channel, chosen by
+ the router in `pool`, and waits on the matching oneshot::Receiver.
 * */
 
 fn init_worker_ref_pairs<P: Predictor + 'static>(
