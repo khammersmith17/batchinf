@@ -1,6 +1,7 @@
 use batchinf::{
-    BatchTrigger, BatcherConfig, BatcherConfigBuilder, BatcherMetrics, Batchinf, BatchinfError,
-    Predictor, PredictorStatus, StartupError, WorkerSnapshot, WorkerStatus, get_batcher,
+    BatchConfigError, BatchTrigger, BatcherConfig, BatcherConfigBuilder, BatcherMetrics, Batchinf,
+    BatchinfError, Predictor, PredictorStatus, StartupError, WorkerSnapshot, WorkerStatus,
+    get_batcher,
 };
 use std::{
     num::{NonZeroU8, NonZeroU32},
@@ -94,6 +95,7 @@ impl Predictor for CountingPredictor {
 struct TestMetrics {
     capacity_triggers: AtomicU32,
     timeout_triggers: AtomicU32,
+    preferred_triggers: AtomicU32,
     ok_completions: AtomicU32,
     err_completions: AtomicU32,
     request_timeouts: AtomicU32,
@@ -108,6 +110,7 @@ impl TestMetrics {
         Arc::new(Self {
             capacity_triggers: AtomicU32::new(0),
             timeout_triggers: AtomicU32::new(0),
+            preferred_triggers: AtomicU32::new(0),
             ok_completions: AtomicU32::new(0),
             err_completions: AtomicU32::new(0),
             request_timeouts: AtomicU32::new(0),
@@ -123,6 +126,9 @@ impl TestMetrics {
     }
     fn timeout_triggers(&self) -> u32 {
         self.timeout_triggers.load(Ordering::SeqCst)
+    }
+    fn preferred_triggers(&self) -> u32 {
+        self.preferred_triggers.load(Ordering::SeqCst)
     }
     fn ok_completions(&self) -> u32 {
         self.ok_completions.load(Ordering::SeqCst)
@@ -154,6 +160,9 @@ impl BatcherMetrics for TestMetrics {
         match trigger {
             BatchTrigger::Capacity => self.capacity_triggers.fetch_add(1, Ordering::SeqCst),
             BatchTrigger::Timeout => self.timeout_triggers.fetch_add(1, Ordering::SeqCst),
+            BatchTrigger::PreferredSize => self.preferred_triggers.fetch_add(1, Ordering::SeqCst),
+            // `BatchTrigger` is non-exhaustive; a trigger added later is not counted.
+            _ => 0,
         };
     }
 
@@ -2125,6 +2134,10 @@ fn test_config_builder_defaults() {
         config.startup_timeout,
         BatcherConfig::DEFAULT_STARTUP_TIMEOUT
     );
+    assert!(
+        config.preferred_batch_sizes.is_empty(),
+        "there should be no preferred batch sizes by default"
+    );
 }
 
 // Every option can be overridden in one chained expression, and an explicit queue_size is not
@@ -2167,6 +2180,131 @@ fn test_config_builder_is_reusable() {
     assert_eq!(second.pool_size.get(), 2);
     assert_eq!(second.queue_size.get(), 64);
     assert_eq!(first.queue_size.get(), 8);
+}
+
+fn preferred(values: &[u32]) -> Vec<NonZeroU32> {
+    values
+        .iter()
+        .map(|&v| NonZeroU32::new(v).unwrap())
+        .collect()
+}
+
+/// Factory for [`EchoPredictor`] that counts how many times it is called.
+fn counting_factory(
+    calls: &Arc<AtomicU32>,
+) -> Arc<dyn Fn(u8) -> Result<EchoPredictor, TestError> + Send + Sync> {
+    let calls = Arc::clone(calls);
+    Arc::new(move |_worker_id| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(EchoPredictor)
+    })
+}
+
+// An invalid config is rejected by `get_batcher` with `InvalidConfig`, before any worker is
+// started, so the factory is never called. The builder itself does not reject it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_invalid_preferred_batch_sizes_are_rejected_at_startup() {
+    let cases = [
+        (
+            preferred(&[16, 8]),
+            BatchConfigError::UnsortedPreferredBatchSizes,
+        ),
+        (
+            preferred(&[8, 8]),
+            BatchConfigError::DuplicatePreferredBatchSize(8),
+        ),
+        (
+            preferred(&[8, 64]),
+            BatchConfigError::PreferredBatchSizeTooLarge {
+                size: 64,
+                batch_size: 32,
+            },
+        ),
+        (
+            preferred(&[1, 2, 3, 4, 5, 6, 7, 8, 9]),
+            BatchConfigError::TooManyPreferredBatchSizes { count: 9, max: 8 },
+        ),
+    ];
+
+    for (sizes, expected) in cases {
+        let calls = Arc::new(AtomicU32::new(0));
+        let config = config_builder(32, 10, 2)
+            .preferred_batch_sizes(sizes.clone())
+            .build();
+        let result = get_batcher(counting_factory(&calls), config).await;
+
+        match result {
+            Err(StartupError::InvalidConfig(err)) => {
+                assert_eq!(err, expected, "wrong reason for preferred sizes {sizes:?}");
+            }
+            Err(other) => panic!("expected InvalidConfig for {sizes:?}, got {other:?}"),
+            Ok(_) => panic!("preferred sizes {sizes:?} should be rejected"),
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no worker should be started for an invalid config: {sizes:?}"
+        );
+    }
+}
+
+// The config's fields are public, so it can be changed after `build`. `get_batcher` checks the
+// config it is given, so such a change cannot get around the validation.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_config_changed_after_build_is_validated() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let mut config = config(32, 10, 1);
+    config.preferred_batch_sizes = preferred(&[8, 64]);
+
+    let result = get_batcher(counting_factory(&calls), config).await;
+    assert!(
+        matches!(
+            result,
+            Err(StartupError::InvalidConfig(
+                BatchConfigError::PreferredBatchSizeTooLarge { size: 64, .. }
+            ))
+        ),
+        "a preferred size larger than the batch size should be rejected: {:?}",
+        result.err()
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no worker should be started"
+    );
+}
+
+// `InvalidConfig` exposes the reason as its source rather than repeating it in its message, so
+// error reporters that print the chain show it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_invalid_config_error_exposes_the_reason_as_source() {
+    use std::error::Error;
+
+    let config = config_builder(32, 10, 1)
+        .preferred_batch_sizes(preferred(&[16, 8]))
+        .build();
+    let err = match get_batcher(factory(EchoPredictor), config).await {
+        Err(err) => err,
+        Ok(_) => panic!("unsorted preferred sizes should be rejected"),
+    };
+    assert_eq!(err.to_string(), "Invalid batcher config");
+    let source = err.source().expect("the reason should be the source");
+    assert_eq!(
+        source.to_string(),
+        "preferred batch sizes must be in ascending order"
+    );
+}
+
+// Valid preferred batch sizes pass validation, and the batcher starts and serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_valid_preferred_batch_sizes_start_the_batcher() {
+    let config = config_builder(32, 10, 1)
+        .preferred_batch_sizes(preferred(&[4, 8, 16, 32]))
+        .build();
+    let batcher = get_batcher(factory(EchoPredictor), config)
+        .await
+        .expect("valid preferred batch sizes should start the batcher");
+    assert_eq!(batcher.predict(7).await.unwrap(), 7);
 }
 
 // A config built with only the required settings is enough to start a working batcher.
@@ -3356,5 +3494,453 @@ async fn test_first_batch_after_rebuild_waits_for_its_timeout() {
         matches!(after_rebuild, [(1, BatchTrigger::Timeout)]),
         "the first batch after the rebuild should report one Timeout trigger of size 1, got \
          {after_rebuild:?}"
+    );
+}
+
+/// Echoes its input after sleeping `delay` per batch.
+#[derive(Clone)]
+struct DelayedEchoPredictor {
+    delay: Duration,
+}
+
+impl Predictor for DelayedEchoPredictor {
+    type Input = u64;
+    type Output = u64;
+    type Error = TestError;
+
+    fn predict_batch(&mut self, inp: Vec<u64>) -> Result<Vec<u64>, TestError> {
+        std::thread::sleep(self.delay);
+        Ok(inp)
+    }
+}
+
+// A batch that reaches a preferred size while the predictor is idle goes out straight away,
+// without waiting to fill up or for its timeout, and reports a `PreferredSize` trigger.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_batch_at_a_preferred_size_is_sent_when_the_predictor_is_idle() {
+    let metrics = TestMetrics::new();
+    // The batch never fills (16) or times out (10s) during the test.
+    let batcher = get_batcher(
+        factory(EchoPredictor),
+        config_builder(16, 10_000, 1)
+            .queue_size(NonZeroU32::new(16).unwrap())
+            .preferred_batch_sizes(preferred(&[4]))
+            .metrics(metrics.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    let handles: Vec<_> = (0..4u64)
+        .map(|i| {
+            let b = batcher.clone();
+            tokio::spawn(async move { (i, b.predict(i).await) })
+        })
+        .collect();
+    let results = tokio::time::timeout(Duration::from_secs(1), join(handles))
+        .await
+        .expect("a batch at a preferred size should not wait for its 10s timeout");
+    assert!(
+        results.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
+        "every request should be served: {results:?}"
+    );
+
+    assert_eq!(metrics.preferred_triggers(), 1, "one preferred-size batch");
+    assert_eq!(metrics.last_trigger_size(), 4);
+    assert_eq!(metrics.capacity_triggers(), 0);
+    assert_eq!(metrics.timeout_triggers(), 0);
+}
+
+// When the predictor goes idle while a batch is filling, the batch is split at the largest
+// preferred size it can fill, and the requests left over go out in a later batch.
+//
+// Timeline (ms), preferred sizes [4, 8], batch size 16, batch timeout 500, 200 per batch: batch A
+// (4 requests, sent at 0) reaches size 4 while the predictor is idle and goes out straight away.
+// Ten requests (sent at 20) wait while A runs: they pass sizes 4 and 8, but the predictor is busy.
+// At ~200 the predictor goes idle, and the batch of 10 is split at 8. The 2 left over are below
+// every preferred size, so they go out when their timeout fires, at ~520.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_batch_is_split_at_a_preferred_size_when_the_predictor_goes_idle() {
+    let triggers = Arc::new(TriggerLog::default());
+    let batcher = get_batcher(
+        factory(DelayedEchoPredictor {
+            delay: Duration::from_millis(200),
+        }),
+        config_builder(16, 500, 1)
+            .queue_size(NonZeroU32::new(32).unwrap())
+            .preferred_batch_sizes(preferred(&[4, 8]))
+            .metrics(triggers.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    let send = |inputs: std::ops::Range<u64>| -> Vec<_> {
+        inputs
+            .map(|i| {
+                let b = batcher.clone();
+                tokio::spawn(async move { (i, b.predict(i).await) })
+            })
+            .collect()
+    };
+    let mut handles = send(0..4);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    handles.extend(send(100..110));
+
+    let results = tokio::time::timeout(Duration::from_secs(3), join(handles))
+        .await
+        .expect("every request should be served");
+    assert!(
+        results.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
+        "every request should be served: {results:?}"
+    );
+
+    let log = triggers.0.lock().unwrap();
+    assert!(
+        matches!(
+            log.as_slice(),
+            [
+                (4, BatchTrigger::PreferredSize),
+                (8, BatchTrigger::PreferredSize),
+                (2, BatchTrigger::Timeout),
+            ]
+        ),
+        "expected a batch of 4, then the waiting batch split at 8, then the 2 left over: {log:?}"
+    );
+}
+
+/// Records the size, trigger and time of every batch trigger.
+#[derive(Default)]
+struct TimedTriggerLog(std::sync::Mutex<Vec<(usize, BatchTrigger, Instant)>>);
+
+impl BatcherMetrics for TimedTriggerLog {
+    fn on_batch_trigger(&self, batch_size: usize, trigger: BatchTrigger) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((batch_size, trigger, Instant::now()));
+    }
+}
+
+// The requests left over after a split get their own deadline: `batch_timeout` after the oldest of
+// them arrived, not the deadline of the batch they were split from.
+//
+// Timeline (ms), preferred size 4, batch size 16, batch timeout 500, 300 per batch: batch X (4,
+// sent at 0) goes out while the predictor is idle, which then stays busy until ~300. Batch Y
+// starts at 10, so its deadline is ~510, and reaches 4 at 20 while the predictor is busy. Two more
+// requests arrive at 250. At ~300 the predictor goes idle and Y is split at 4, leaving the two from
+// 250, which are below every preferred size and so wait for their timeout. That timeout should
+// fire at ~750, not at Y's ~510.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_leftovers_after_a_split_get_their_own_deadline() {
+    let triggers = Arc::new(TimedTriggerLog::default());
+    let timeout = Duration::from_millis(500);
+    let batcher = get_batcher(
+        factory(DelayedEchoPredictor {
+            delay: Duration::from_millis(300),
+        }),
+        config_builder(16, timeout.as_millis() as u64, 1)
+            .queue_size(NonZeroU32::new(32).unwrap())
+            .preferred_batch_sizes(preferred(&[4]))
+            .metrics(triggers.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    let send = |inputs: std::ops::Range<u64>| -> Vec<_> {
+        inputs
+            .map(|i| {
+                let b = batcher.clone();
+                tokio::spawn(async move { (i, b.predict(i).await) })
+            })
+            .collect()
+    };
+    let mut handles = send(0..4);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    handles.extend(send(100..101));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    handles.extend(send(101..104));
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    let leftovers_sent = Instant::now();
+    handles.extend(send(200..202));
+
+    let results = tokio::time::timeout(Duration::from_secs(3), join(handles))
+        .await
+        .expect("every request should be served");
+    assert!(
+        results.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
+        "every request should be served: {results:?}"
+    );
+
+    let log = triggers.0.lock().unwrap();
+    let summary: Vec<_> = log
+        .iter()
+        .map(|(size, trigger, _)| (*size, *trigger))
+        .collect();
+    let [
+        (4, BatchTrigger::PreferredSize, _),
+        (4, BatchTrigger::PreferredSize, _),
+        (2, BatchTrigger::Timeout, leftover_trigger),
+    ] = log.as_slice()
+    else {
+        panic!("expected batch X, batch Y split at 4, then the 2 left over: {summary:?}");
+    };
+
+    let waited = leftover_trigger.duration_since(leftovers_sent);
+    assert!(
+        waited >= timeout - Duration::from_millis(50),
+        "the leftovers' timeout should run from their own arrival, but it fired {waited:?} after \
+         they arrived, with a batch timeout of {timeout:?}"
+    );
+    assert!(
+        waited <= timeout + Duration::from_millis(150),
+        "the leftovers should not wait much longer than the batch timeout: waited {waited:?}"
+    );
+}
+
+// A burst does not produce a run of small batches. Once a batch is handed to an idle predictor,
+// the predictor counts as busy straight away, so requests arriving in the same burst keep
+// accumulating until it is idle again, rather than going out at the smallest preferred size.
+//
+// Preferred sizes [4, 8], batch size 16, batch timeout 10s, 200ms per batch: 12 requests arrive at
+// once. The first 4 go out while the predictor is idle; the other 8 must form one batch of 8.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_burst_forms_the_largest_preferred_batch() {
+    let triggers = Arc::new(TriggerLog::default());
+    let batcher = get_batcher(
+        factory(DelayedEchoPredictor {
+            delay: Duration::from_millis(200),
+        }),
+        config_builder(16, 10_000, 1)
+            .queue_size(NonZeroU32::new(32).unwrap())
+            .preferred_batch_sizes(preferred(&[4, 8]))
+            .metrics(triggers.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    let handles: Vec<_> = (0..12u64)
+        .map(|i| {
+            let b = batcher.clone();
+            tokio::spawn(async move { (i, b.predict(i).await) })
+        })
+        .collect();
+    let results = tokio::time::timeout(Duration::from_secs(2), join(handles))
+        .await
+        .expect("every request should be served without waiting for the 10s timeout");
+    assert!(
+        results.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
+        "every request should be served: {results:?}"
+    );
+
+    let log = triggers.0.lock().unwrap();
+    assert!(
+        matches!(
+            log.as_slice(),
+            [
+                (4, BatchTrigger::PreferredSize),
+                (8, BatchTrigger::PreferredSize),
+            ]
+        ),
+        "the burst should go out as a batch of 4, then one batch of 8: {log:?}"
+    );
+}
+
+/// Echoes its input and records `(worker_id, batch size)` for every batch it runs.
+struct WorkerBatchRecorder {
+    worker_id: u8,
+    batches: Arc<std::sync::Mutex<Vec<(u8, usize)>>>,
+}
+
+impl Predictor for WorkerBatchRecorder {
+    type Input = u64;
+    type Output = u64;
+    type Error = TestError;
+
+    fn predict_batch(&mut self, inp: Vec<u64>) -> Result<Vec<u64>, TestError> {
+        self.batches
+            .lock()
+            .unwrap()
+            .push((self.worker_id, inp.len()));
+        Ok(inp)
+    }
+}
+
+// Each worker in a pool tracks its own predictor's idle state, so each sends its own batch as soon
+// as it reaches a preferred size.
+//
+// Preferred size 4, batch size 16, batch timeout 10s, 2 workers: 8 requests are sent one at a time.
+// While both workers are waiting, the router alternates between them, so each gets 4 and sends
+// them as soon as its batch reaches 4.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_each_worker_in_a_pool_sends_its_own_preferred_batch() {
+    let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory_batches = Arc::clone(&batches);
+    let batcher = get_batcher(
+        Arc::new(move |worker_id: u8| {
+            Ok::<_, TestError>(WorkerBatchRecorder {
+                worker_id,
+                batches: Arc::clone(&factory_batches),
+            })
+        }),
+        config_builder(16, 10_000, 2)
+            .queue_size(NonZeroU32::new(16).unwrap())
+            .preferred_batch_sizes(preferred(&[4]))
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    let mut handles = Vec::new();
+    for i in 0..8u64 {
+        let b = batcher.clone();
+        handles.push(tokio::spawn(async move { (i, b.predict(i).await) }));
+        // One at a time, so the router sees both workers waiting for each request.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let results = tokio::time::timeout(Duration::from_secs(2), join(handles))
+        .await
+        .expect("every request should be served without waiting for the 10s timeout");
+    assert!(
+        results.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
+        "every request should be served: {results:?}"
+    );
+
+    let mut batches = batches.lock().unwrap().clone();
+    batches.sort_unstable();
+    assert_eq!(
+        batches,
+        vec![(0, 4), (1, 4)],
+        "each worker should run one batch of the preferred size"
+    );
+}
+
+// A rebuilt predictor counts as idle, so the first batch to reach a preferred size after a
+// rebuild goes out straight away instead of waiting for its timeout.
+//
+// Preferred size 4, batch size 16, batch timeout 10s: the first batch panics and the rebuild takes
+// 200ms. Once the predictor is Alive again, 4 more requests are sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_preferred_batch_is_sent_straight_after_a_rebuild() {
+    let triggers = Arc::new(TriggerLog::default());
+    let batcher = get_batcher(
+        slow_rebuild_factory(Duration::from_millis(200), Duration::from_millis(50)),
+        config_builder(16, 10_000, 1)
+            .queue_size(NonZeroU32::new(16).unwrap())
+            .preferred_batch_sizes(preferred(&[4]))
+            .metrics(triggers.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    let send = |inputs: std::ops::Range<u64>| -> Vec<_> {
+        inputs
+            .map(|i| {
+                let b = batcher.clone();
+                tokio::spawn(async move { (i, b.predict(i).await) })
+            })
+            .collect()
+    };
+    let panicked = tokio::time::timeout(Duration::from_secs(2), join(send(0..4)))
+        .await
+        .expect("the batch that panicked should fail promptly");
+    assert!(
+        panicked
+            .iter()
+            .all(|(_, r)| matches!(r, Err(BatchinfError::InternalError))),
+        "the batch that panicked should fail with InternalError: {panicked:?}"
+    );
+    assert!(
+        wait_for_predictor_status(&batcher, 0, PredictorStatus::Alive, Duration::from_secs(2))
+            .await,
+        "the predictor should finish its rebuild"
+    );
+
+    let served = tokio::time::timeout(Duration::from_secs(1), join(send(10..14)))
+        .await
+        .expect("a preferred batch after a rebuild should not wait for its 10s timeout");
+    assert!(
+        served.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
+        "the rebuilt predictor should serve the batch: {served:?}"
+    );
+
+    let log = triggers.0.lock().unwrap();
+    assert!(
+        matches!(log.last(), Some((4, BatchTrigger::PreferredSize))),
+        "the batch after the rebuild should go out at the preferred size: {log:?}"
+    );
+}
+
+// A batch whose requests were all cancelled before inference leaves the predictor idle, so a later
+// batch at a preferred size still goes out straight away.
+//
+// Preferred size 4, batch size 16, batch timeout 10s, 300ms per batch: batch A (4, sent at 0) goes out
+// while the predictor is idle and keeps it busy until ~300. Four requests with a 50ms timeout (sent
+// at 10) reach size 4 while it is busy, then time out. At ~300 that batch goes out with every
+// request cancelled, so the inference thread drops it without running inference. Four more
+// requests (sent at 400) must then go out straight away.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cancelled_batch_does_not_block_later_preferred_batches() {
+    let triggers = Arc::new(TriggerLog::default());
+    let batcher = get_batcher(
+        factory(DelayedEchoPredictor {
+            delay: Duration::from_millis(300),
+        }),
+        config_builder(16, 10_000, 1)
+            .queue_size(NonZeroU32::new(16).unwrap())
+            .preferred_batch_sizes(preferred(&[4]))
+            .metrics(triggers.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    let send = |inputs: std::ops::Range<u64>| -> Vec<_> {
+        inputs
+            .map(|i| {
+                let b = batcher.clone();
+                tokio::spawn(async move { (i, b.predict(i).await) })
+            })
+            .collect()
+    };
+    let batch_a = send(0..4);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let cancelled: Vec<_> = (100..104u64)
+        .map(|i| {
+            let b = batcher.clone();
+            tokio::spawn(async move { b.predict_with_timeout(i, Duration::from_millis(50)).await })
+        })
+        .collect();
+    assert!(
+        join(cancelled)
+            .await
+            .iter()
+            .all(|r| matches!(r, Err(BatchinfError::TimeoutError))),
+        "the requests with a 50ms timeout should time out while the predictor is busy"
+    );
+    assert!(
+        join(batch_a)
+            .await
+            .iter()
+            .all(|(i, r)| matches!(r, Ok(v) if v == i))
+    );
+
+    // By now batch A has finished and the cancelled batch has been dropped.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let later = tokio::time::timeout(Duration::from_secs(1), join(send(200..204)))
+        .await
+        .expect("a preferred batch after a cancelled batch should not wait for its 10s timeout");
+    assert!(
+        later.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
+        "the later batch should be served: {later:?}"
+    );
+
+    let log = triggers.0.lock().unwrap();
+    assert!(
+        matches!(log.last(), Some((4, BatchTrigger::PreferredSize))),
+        "the later batch should go out at the preferred size: {log:?}"
     );
 }

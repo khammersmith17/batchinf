@@ -1,9 +1,12 @@
-use super::OutputSender;
-use crate::predictor::Predictor;
+use crate::{
+    predictor::Predictor,
+    types::{FunnelMessage, OutputSender},
+};
+
 /// Buffer for inference input and the senders.
 ///
 /// Inference requests and sender to hand back are element wise pairs.
-pub(super) struct WorkerBuffer<P: Predictor> {
+pub(crate) struct WorkerBuffer<P: Predictor> {
     pub(super) sender_buffer: Vec<OutputSender<P>>,
     pub(super) input_buffer: Vec<P::Input>,
 }
@@ -44,9 +47,24 @@ impl<P: Predictor> WorkerBuffer<P> {
         self.sender_buffer.swap_remove(idx);
     }
 
-    pub(super) fn push(&mut self, request: P::Input, sender: OutputSender<P>) {
-        self.sender_buffer.push(sender);
-        self.input_buffer.push(request);
+    pub(super) fn push(&mut self, msg: FunnelMessage<P::Input, P::Output, P::Error>) {
+        let FunnelMessage { input, tx } = msg;
+        self.sender_buffer.push(tx);
+        self.input_buffer.push(input);
+    }
+
+    /// Take a subset of a batch when a preferred batch size is satisfied, returning the first
+    /// `batch_size` items.
+    pub(super) fn take_front(&mut self, batch_size: usize) -> WorkerBuffer<P> {
+        let mut new = Self::new(self.cap());
+        // Move the remaining inference requests to the new copy, draining from the current buffer.
+        new.sender_buffer
+            .extend(self.sender_buffer.drain(batch_size..));
+        new.input_buffer
+            .extend(self.input_buffer.drain(batch_size..));
+
+        // Replace the current buffer with the new buffer.
+        std::mem::replace(self, new)
     }
 
     // Returns the number of items in the buffer.
@@ -81,7 +99,7 @@ impl<P: Predictor> WorkerBuffer<P> {
 #[cfg(test)]
 mod test_buffer {
     use super::WorkerBuffer;
-    use crate::predictor::Predictor;
+    use crate::{predictor::Predictor, types::FunnelMessage};
 
     #[derive(Debug)]
     struct DummyError;
@@ -120,7 +138,7 @@ mod test_buffer {
             let (tx, rx) = tokio::sync::oneshot::channel::<
                 Result<usize, crate::error::BatchinfError<DummyError>>,
             >();
-            buffer.push(i, tx);
+            buffer.push(FunnelMessage { input: i, tx });
             if i % 2 == 0 {
                 recv_vec.push(rx)
             }
@@ -147,7 +165,7 @@ mod test_buffer {
             let (tx, rx) = tokio::sync::oneshot::channel::<
                 Result<usize, crate::error::BatchinfError<DummyError>>,
             >();
-            buffer.push(i, tx);
+            buffer.push(FunnelMessage { input: i, tx });
             if i % 2 == 1 {
                 recv_vec.push(rx)
             }
@@ -174,7 +192,7 @@ mod test_buffer {
             let (tx, rx) = tokio::sync::oneshot::channel::<
                 Result<usize, crate::error::BatchinfError<DummyError>>,
             >();
-            buffer.push(i, tx);
+            buffer.push(FunnelMessage { input: i, tx });
             if i % 3 == 0 {
                 recv_vec.push(rx)
             }
@@ -199,7 +217,7 @@ mod test_buffer {
             let (tx, _) = tokio::sync::oneshot::channel::<
                 Result<usize, crate::error::BatchinfError<DummyError>>,
             >();
-            buffer.push(i, tx);
+            buffer.push(FunnelMessage { input: i, tx });
         }
         buffer.filter_canceled();
 

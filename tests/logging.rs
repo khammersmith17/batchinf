@@ -110,10 +110,10 @@ where
                 if span_name.is_none() && span.name().starts_with("batchinf") {
                     span_name = Some(span.name());
                 }
-                if worker_id.is_none() {
-                    if let Some(SpanWorkerId(Some(id))) = span.extensions().get::<SpanWorkerId>() {
-                        worker_id = Some(*id);
-                    }
+                if worker_id.is_none()
+                    && let Some(SpanWorkerId(Some(id))) = span.extensions().get::<SpanWorkerId>()
+                {
+                    worker_id = Some(*id);
                 }
             }
         }

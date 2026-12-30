@@ -4,7 +4,7 @@
 //!
 //! Dynamic inference batching is the technique of queueing up many requests, and performing
 //! inference across many examples at once, rather than per example. A batch runs as soon as it is
-//! full, or once a timeout passes, whichever comes first. This is useful for stateless
+//! it can be scheduled based on the configurations. This is useful for stateless
 //! inference, things like image models, generating embeddings, etc. This crate does not currently
 //! support continuous batching.
 //!
@@ -122,11 +122,13 @@ pub(crate) mod predictor;
 pub(crate) mod setup;
 pub(crate) mod shutdown;
 pub(crate) mod state;
+pub(crate) mod time;
+pub(crate) mod types;
 pub(crate) mod worker;
 
 pub use batcher::Batchinf;
 pub use config::{BatcherConfig, BatcherConfigBuilder};
-pub use error::{BatchinfError, StartupError};
+pub use error::{BatchConfigError, BatchinfError, StartupError};
 pub use observability::{BatchTrigger, BatcherMetrics};
 pub use predictor::{Predictor, PredictorFactory};
 pub use setup::get_batcher;

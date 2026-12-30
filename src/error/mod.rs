@@ -7,6 +7,7 @@ use tokio::sync::oneshot::error::RecvError;
 /// [`predict_with_timeout`](`crate::Batchinf::predict_with_timeout`) and
 /// [`blocking_try_predict`](`crate::Batchinf::blocking_try_predict`).
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum BatchinfError<E>
 where
     E: std::error::Error + Send + Sync + 'static,
@@ -89,6 +90,7 @@ where
 /// that is already running cannot be interrupted, so it runs to completion in the background and
 /// its predictor is then dropped.
 #[derive(Debug, Error, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StartupError<E> {
     /// Not every worker built its predictor within
     /// [`BatcherConfig::startup_timeout`](`crate::BatcherConfig::startup_timeout`).
@@ -113,4 +115,39 @@ pub enum StartupError<E> {
     /// its inference thread could not be spawned.
     #[error("Worker unable to start due to internal error")]
     InternalError,
+    /// The [`BatcherConfig`](`crate::BatcherConfig`) is invalid. No worker was started.
+    ///
+    /// The reason is this error's [`source`](std::error::Error::source), or match on the variant
+    /// to get it directly.
+    #[error("Invalid batcher config")]
+    InvalidConfig(#[from] BatchConfigError),
+}
+
+/// Why a [`BatcherConfig`](`crate::BatcherConfig`) was rejected, returned by
+/// [`get_batcher`](`crate::get_batcher`) as [`StartupError::InvalidConfig`].
+#[derive(Debug, Error, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BatchConfigError {
+    /// More preferred batch sizes were given than are supported.
+    #[error("{count} preferred batch sizes were given, but at most {max} are supported")]
+    TooManyPreferredBatchSizes {
+        /// The number of preferred batch sizes given.
+        count: usize,
+        /// The maximum number supported.
+        max: usize,
+    },
+    /// A preferred batch size appears more than once.
+    #[error("preferred batch size {0} appears more than once")]
+    DuplicatePreferredBatchSize(u32),
+    /// The preferred batch sizes are not in ascending order.
+    #[error("preferred batch sizes must be in ascending order")]
+    UnsortedPreferredBatchSizes,
+    /// A preferred batch size is larger than the batch size, so it could never be filled.
+    #[error("preferred batch size {size} is larger than the batch size {batch_size}")]
+    PreferredBatchSizeTooLarge {
+        /// The preferred batch size that is too large.
+        size: u32,
+        /// The configured batch size.
+        batch_size: u32,
+    },
 }

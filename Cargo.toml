@@ -1,8 +1,8 @@
 [package]
 name = "batchinf"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 description = "A drop in runtime for dynamic ML inference batching. This is useful to saturate a device (TPU/GPU) and increase throughput for expensive ML inference."
 license = "MIT"
 repository = "https://github.com/khammersmith17/batchinf"

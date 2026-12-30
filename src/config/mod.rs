@@ -1,12 +1,55 @@
-use crate::observability::BatcherMetrics;
+use crate::{error::BatchConfigError, observability::BatcherMetrics, types::PreferredBatchSizes};
 use std::{
     num::{NonZeroU8, NonZeroU32},
     sync::Arc,
     time::Duration,
 };
 
+/// Checks that the preferred batch sizes fit the inline storage and are strictly ascending.
+fn validate_preferred_batch_sizes(
+    sizes: &[NonZeroU32],
+    batch_size: NonZeroU32,
+) -> Result<(), BatchConfigError> {
+    if sizes.len() > PreferredBatchSizes::MAX_PREFERRED_BATCH_SIZES {
+        return Err(BatchConfigError::TooManyPreferredBatchSizes {
+            count: sizes.len(),
+            max: PreferredBatchSizes::MAX_PREFERRED_BATCH_SIZES,
+        });
+    }
+
+    for pair in sizes.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(BatchConfigError::DuplicatePreferredBatchSize(pair[0].get()));
+        }
+        if pair[0] > pair[1] {
+            return Err(BatchConfigError::UnsortedPreferredBatchSizes);
+        }
+    }
+
+    if let Some(&largest) = sizes.last()
+        && largest > batch_size
+    {
+        return Err(BatchConfigError::PreferredBatchSizeTooLarge {
+            size: largest.get(),
+            batch_size: batch_size.get(),
+        });
+    }
+
+    Ok(())
+}
+
 /// Config that defines the batching semantics. An inference batch will fire at the first occurrence
-/// of either the batch size being reached or the timeout.
+/// when the next batch can be scheduled as a result of a trigger condition.
+///
+/// This is either when the size of timeout is reached, or when a preferred size is satisfied and the
+/// predictor goes idle. In this case, a batch of the largest preferred size that is satisifed will
+/// be scheduled for inference. These parameters are per worker.
+///
+/// The timeout can also be thought of as the upper bound time a particular inference request will
+/// sit in the queue.
+///
+/// A batch size trigger fires when a worker's queue is full, this is the result of a preferred
+/// batch size never being met while the predictor was idle.
 ///
 /// Batch size is defined per worker in the pool. Multiple pool workers may be beneficial when the
 /// machine you are running your server on has multiple devices, to maximize utilization.
@@ -37,9 +80,7 @@ use std::{
 /// assert_eq!(config.queue_size.get(), 32);
 /// ```
 ///
-/// The struct is `#[non_exhaustive]`: it cannot be built with a struct literal outside this
-/// crate, so new options can be added without breaking existing code. The fields are public, so
-/// a built config can still be read and adjusted, for example `config.pool_size = ...`.
+/// The struct is `#[non_exhaustive]` as other configurations may be added in later versions.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct BatcherConfig {
@@ -47,7 +88,14 @@ pub struct BatcherConfig {
     pub batch_timeout: Duration,
     /// Batch size per inference run.
     pub batch_size: NonZeroU32,
-    /// The number of workers defined in the pool.
+    /// Batch sizes the predictor runs best at. Empty by default. They must be in ascending order,
+    /// with no duplicates, no larger than [`batch_size`](BatcherConfig::batch_size), and there can
+    /// be at most 8 of them; [`get_batcher`](`crate::get_batcher`) returns
+    /// [`StartupError::InvalidConfig`](`crate::StartupError::InvalidConfig`) otherwise.
+    /// Inference will be scheduled when the queue can satisfy a preferred batch size and the
+    /// predictor is idle. The largest possible preferred batch size will be scheduled.
+    pub preferred_batch_sizes: Vec<NonZeroU32>,
+    /// The number of workers defined in the pool. Useful when the device has multiple GPUs.
     pub pool_size: NonZeroU8,
     /// Capacity of each worker's request queue: the number of requests that can wait for a
     /// worker before it is considered full. When every live worker's queue is full,
@@ -100,6 +148,7 @@ impl BatcherConfig {
     /// |---|---|
     /// | [`pool_size`](BatcherConfigBuilder::pool_size) | 1 worker |
     /// | [`queue_size`](BatcherConfigBuilder::queue_size) | the same as `batch_size`, one batch of backlog per worker |
+    /// | [`preferred_batch_sizes`](BatcherConfigBuilder::preferred_batch_sizes) | none |
     /// | [`worker_start_retries`](BatcherConfigBuilder::worker_start_retries) | 3 |
     /// | [`worker_start_backoff_start`](BatcherConfigBuilder::worker_start_backoff_start) | 100 ms |
     /// | [`max_worker_retry_wait`](BatcherConfigBuilder::max_worker_retry_wait) | 5 s |
@@ -109,6 +158,7 @@ impl BatcherConfig {
         BatcherConfigBuilder {
             batch_size,
             batch_timeout,
+            preferred_batch_sizes: None,
             pool_size: Self::DEFAULT_POOL_SIZE,
             queue_size: None,
             worker_start_retries: Self::DEFAULT_WORKER_START_RETRIES,
@@ -117,6 +167,13 @@ impl BatcherConfig {
             startup_timeout: Self::DEFAULT_STARTUP_TIMEOUT,
             metrics: None,
         }
+    }
+
+    /// Checks the settings that have constraints between them. Called by
+    /// [`get_batcher`](`crate::get_batcher`), so a config whose `pub` fields were changed after
+    /// [`build`](BatcherConfigBuilder::build) is checked too.
+    pub(crate) fn validate(&self) -> Result<(), BatchConfigError> {
+        validate_preferred_batch_sizes(&self.preferred_batch_sizes, self.batch_size)
     }
 }
 
@@ -144,6 +201,7 @@ impl BatcherConfig {
 pub struct BatcherConfigBuilder {
     batch_size: NonZeroU32,
     batch_timeout: Duration,
+    preferred_batch_sizes: Option<Vec<NonZeroU32>>,
     pool_size: NonZeroU8,
     // `None` means "the same as `batch_size`", resolved in `build`.
     queue_size: Option<NonZeroU32>,
@@ -166,6 +224,15 @@ impl BatcherConfigBuilder {
     /// If this is not called, the queue holds as many requests as one batch.
     pub fn queue_size(&mut self, queue_size: NonZeroU32) -> &mut Self {
         self.queue_size = Some(queue_size);
+        self
+    }
+
+    /// Sets the preferred batch sizes. See [`BatcherConfig::preferred_batch_sizes`].
+    ///
+    /// The sizes are checked by [`get_batcher`](`crate::get_batcher`), which returns
+    /// [`StartupError::InvalidConfig`](`crate::StartupError::InvalidConfig`) if they break a rule.
+    pub fn preferred_batch_sizes(&mut self, preferred_batch_sizes: Vec<NonZeroU32>) -> &mut Self {
+        self.preferred_batch_sizes = Some(preferred_batch_sizes);
         self
     }
 
@@ -213,6 +280,7 @@ impl BatcherConfigBuilder {
         BatcherConfig {
             batch_timeout: self.batch_timeout,
             batch_size: self.batch_size,
+            preferred_batch_sizes: self.preferred_batch_sizes.clone().unwrap_or_default(),
             pool_size: self.pool_size,
             queue_size: self.queue_size.unwrap_or(self.batch_size),
             worker_start_retries: self.worker_start_retries,
@@ -228,6 +296,7 @@ impl BatcherConfigBuilder {
 pub(crate) struct InnerConfig {
     pub(crate) timeout: Duration,
     pub(crate) batch_size: u32,
+    pub(crate) preferred_batch_sizes: PreferredBatchSizes,
 }
 
 impl From<BatcherConfig> for InnerConfig {
@@ -235,11 +304,107 @@ impl From<BatcherConfig> for InnerConfig {
         let BatcherConfig {
             batch_timeout: timeout,
             batch_size,
+            preferred_batch_sizes,
             ..
         } = conf;
+        // Already checked by `BatcherConfig::validate` in `get_batcher`.
+        let preferred_batch_sizes = PreferredBatchSizes::new(preferred_batch_sizes);
         InnerConfig {
             timeout,
             batch_size: batch_size.into(),
+            preferred_batch_sizes,
         }
+    }
+}
+
+#[cfg(test)]
+mod validate_preferred_batch_sizes_tests {
+    use super::{BatchConfigError, PreferredBatchSizes, validate_preferred_batch_sizes};
+    use std::num::NonZeroU32;
+
+    fn sizes(values: &[u32]) -> Vec<NonZeroU32> {
+        values
+            .iter()
+            .map(|&v| NonZeroU32::new(v).unwrap())
+            .collect()
+    }
+
+    fn validate(values: &[u32], batch_size: u32) -> Result<(), BatchConfigError> {
+        validate_preferred_batch_sizes(&sizes(values), NonZeroU32::new(batch_size).unwrap())
+    }
+
+    #[test]
+    fn no_preferred_sizes_is_valid() {
+        assert_eq!(validate(&[], 32), Ok(()));
+    }
+
+    #[test]
+    fn ascending_sizes_within_the_batch_size_are_valid() {
+        assert_eq!(validate(&[8], 32), Ok(()));
+        assert_eq!(validate(&[4, 8, 16], 32), Ok(()));
+    }
+
+    #[test]
+    fn a_size_equal_to_the_batch_size_is_valid() {
+        assert_eq!(validate(&[8, 32], 32), Ok(()));
+    }
+
+    #[test]
+    fn the_maximum_number_of_sizes_is_valid() {
+        let max: Vec<u32> = (1..=PreferredBatchSizes::MAX_PREFERRED_BATCH_SIZES as u32).collect();
+        assert_eq!(validate(&max, 64), Ok(()));
+    }
+
+    #[test]
+    fn too_many_sizes_is_rejected() {
+        let too_many: Vec<u32> =
+            (1..=PreferredBatchSizes::MAX_PREFERRED_BATCH_SIZES as u32 + 1).collect();
+        assert_eq!(
+            validate(&too_many, 64),
+            Err(BatchConfigError::TooManyPreferredBatchSizes {
+                count: PreferredBatchSizes::MAX_PREFERRED_BATCH_SIZES + 1,
+                max: PreferredBatchSizes::MAX_PREFERRED_BATCH_SIZES,
+            })
+        );
+    }
+
+    #[test]
+    fn a_duplicate_size_is_rejected() {
+        assert_eq!(
+            validate(&[4, 8, 8, 16], 32),
+            Err(BatchConfigError::DuplicatePreferredBatchSize(8))
+        );
+    }
+
+    #[test]
+    fn unsorted_sizes_are_rejected() {
+        assert_eq!(
+            validate(&[16, 8], 32),
+            Err(BatchConfigError::UnsortedPreferredBatchSizes)
+        );
+    }
+
+    #[test]
+    fn a_size_larger_than_the_batch_size_is_rejected() {
+        assert_eq!(
+            validate(&[8, 64], 32),
+            Err(BatchConfigError::PreferredBatchSizeTooLarge {
+                size: 64,
+                batch_size: 32,
+            })
+        );
+    }
+
+    #[test]
+    fn the_count_is_checked_before_the_order() {
+        // Too many, and also unsorted: the count is reported, since it is checked first.
+        let too_many_unsorted: Vec<u32> =
+            (1..=PreferredBatchSizes::MAX_PREFERRED_BATCH_SIZES as u32 + 1)
+                .rev()
+                .collect();
+        assert!(matches!(
+            validate(&too_many_unsorted, 64),
+            Err(BatchConfigError::TooManyPreferredBatchSizes { .. })
+        ));
     }
 }

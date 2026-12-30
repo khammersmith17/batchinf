@@ -1,10 +1,13 @@
 /// Enum describing what triggered a batch to fire.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum BatchTrigger {
     /// The batch reached `batch_size` requests.
     Capacity,
     /// `batch_timeout` elapsed since the first request of the batch, before it filled up.
     Timeout,
+    /// When a Predictor is idle and a preferred batch size is satisfied.
+    PreferredSize,
 }
 
 /// Hooks for reporting batcher metrics to any backend. Implement this trait and pass it to
@@ -35,9 +38,9 @@ pub trait BatcherMetrics: Send + Sync + 'static {
     /// not reported. If the inference thread is busy with a batch already queued, this fires
     /// once there is room, which can be a while after the batch filled or timed out.
     ///
-    /// `batch_size` is the number of requests accumulated when the batch fired. Requests that
-    /// were cancelled while waiting are removed just before inference, so the size reported by
-    /// [`on_batch_complete_ok`](BatcherMetrics::on_batch_complete_ok) and
+    /// `batch_size` is the number of requests accumulated when the batch fired or the size of the
+    /// preferred batch. Requests that were cancelled while waiting are removed just before inference,
+    /// so the size reported by [`on_batch_complete_ok`](BatcherMetrics::on_batch_complete_ok) and
     /// [`on_batch_complete_err`](BatcherMetrics::on_batch_complete_err) can be smaller, and a
     /// batch whose requests were all cancelled reports no completion at all.
     fn on_batch_trigger(&self, batch_size: usize, trigger: BatchTrigger) {}

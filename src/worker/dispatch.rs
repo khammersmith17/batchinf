@@ -1,8 +1,8 @@
-use super::{InferenceResult, OutputSender};
 use crate::{
     error::BatchinfError,
     observability::{BatcherMetrics, InfBatchMetrics, emitters},
     predictor::Predictor,
+    types::{InferenceResult, OutputSender},
 };
 use std::sync::Arc;
 

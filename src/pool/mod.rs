@@ -1,6 +1,7 @@
 use crate::{
     error::BatchinfError,
     state::{QueuePushResult, WorkerRef, WorkerSnapshot},
+    types::{FunnelMessage, TryPushResult},
 };
 use std::sync::{
     Arc,
@@ -9,14 +10,6 @@ use std::sync::{
 use tokio::sync::{Notify, futures::Notified};
 
 type PoolSlab<Input, Output, Error> = Box<[WorkerRef<Input, Output, Error>]>;
-
-pub(crate) type FunnelMessage<Input, Output, Error> = (
-    Input,
-    tokio::sync::oneshot::Sender<Result<Output, BatchinfError<Error>>>,
-);
-
-pub(crate) type TryPushResult<Input, Output, Error> =
-    Result<(), (FunnelMessage<Input, Output, Error>, BatchinfError<Error>)>;
 
 /// Type that holds references to all workers in the pool.
 #[derive(Debug)]

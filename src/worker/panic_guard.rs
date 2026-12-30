@@ -8,9 +8,9 @@ use tracing::error;
 ///
 /// Neither should panic: panics in `predict_batch`, the predictor factory and the user's metrics
 /// callbacks are all caught where they happen. This guard covers anything else, which means a bug
-/// in this crate. Only the predictor status is written. It is a plain store, so either side can write it
-/// safely, unlike the worker status, which only the accumulator may write. `Dead` alone stops the
-/// router from sending this worker requests.
+/// in this crate or in user defined code (Drop impl). Only the predictor status is written. It is a plain
+/// store, so either side can write it safely, unlike the worker status, which only the accumulator may write.
+/// `Dead` alone stops the router from sending this worker requests.
 pub(super) struct PanicGuard {
     state: WorkerState,
     signal: Arc<Notify>,

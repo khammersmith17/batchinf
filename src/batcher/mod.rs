@@ -4,6 +4,7 @@ use crate::{
     pool::WorkerPool,
     shutdown::ShutdownWaiter,
     state::WorkerSnapshot,
+    types::FunnelMessage,
 };
 use std::sync::Arc;
 use tokio::{
@@ -157,7 +158,7 @@ where
     ///   result.
     pub async fn try_predict(&self, input: Input) -> Result<Output, BatchinfError<Error>> {
         let (tx, rx) = oneshot_channel::<Result<Output, BatchinfError<Error>>>();
-        self.inner.pool.push((input, tx))?;
+        self.inner.pool.push(FunnelMessage { input, tx })?;
         rx.await?
     }
 
@@ -185,9 +186,10 @@ where
     /// - [`BatchinfError::InternalError`] — the predictor panicked on this request's batch, or
     ///   panicked or died while the request was queued, or the worker exited before returning a
     ///   result.
-    pub async fn predict(&self, mut input: Input) -> Result<Output, BatchinfError<Error>> {
-        let (mut tx, rx) = oneshot_channel::<Result<Output, BatchinfError<Error>>>();
-        (input, tx) = match self.inner.pool.try_push((input, tx)) {
+    pub async fn predict(&self, input: Input) -> Result<Output, BatchinfError<Error>> {
+        let (tx, rx) = oneshot_channel::<Result<Output, BatchinfError<Error>>>();
+        let mut msg = FunnelMessage { input, tx };
+        msg = match self.inner.pool.try_push(msg) {
             Ok(_) => return rx.await?,
             Err((msg, BatchinfError::QueueFullError)) => msg,
             Err((_, err)) => return Err(err),
@@ -199,7 +201,7 @@ where
 
             notification.as_mut().enable();
 
-            (input, tx) = match self.inner.pool.try_push((input, tx)) {
+            msg = match self.inner.pool.try_push(msg) {
                 Ok(_) => return rx.await?,
                 Err((msg, BatchinfError::QueueFullError)) => msg,
                 Err((_, err)) => return Err(err),
@@ -223,7 +225,7 @@ where
     /// [`try_predict`](Batchinf::try_predict) there instead.
     pub fn blocking_try_predict(&self, input: Input) -> Result<Output, BatchinfError<Error>> {
         let (tx, rx) = oneshot_channel::<Result<Output, BatchinfError<Error>>>();
-        self.inner.pool.push((input, tx))?;
+        self.inner.pool.push(FunnelMessage { input, tx })?;
         rx.blocking_recv()?
     }
 

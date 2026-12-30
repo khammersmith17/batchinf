@@ -1,84 +1,38 @@
 use crate::{
-    error::{BatchinfError, StartupError},
     observability::{BatchTrigger, BatcherMetrics, emitters},
     predictor::{Predictor, PredictorFactory},
     shutdown::ShutdownSender,
     state::{PredictorStatus, WorkerState, WorkerStatus},
+    time::BatchTimes,
+    types::{InputReceiver, JobSender, PreferredBatchSize, PreferredBatchSizes, StartAckSender},
 };
 use std::sync::Arc;
 use tokio::{
     select,
     sync::{
         Notify,
-        mpsc::{Receiver, Sender, channel},
-        oneshot::Sender as OneshotSender,
+        mpsc::{Receiver, channel},
     },
     time::{Duration, Instant, sleep_until},
 };
 
-mod buffer;
+mod batch_outcome;
+pub(crate) mod buffer;
 mod dispatch;
 mod inf;
 mod panic_guard;
+mod signal;
+use batch_outcome::*;
 use buffer::WorkerBuffer;
 use inf::{InferenceRunnerArgs, spawn_inference_runner};
 use panic_guard::PanicGuard;
+use signal::PredictorSignals;
 use tracing::{Instrument, debug, error, info, info_span};
-
-pub(crate) type OutputSender<P> =
-    OneshotSender<Result<<P as Predictor>::Output, BatchinfError<<P as Predictor>::Error>>>;
-pub(crate) type InputReceiver<P> = Receiver<(<P as Predictor>::Input, OutputSender<P>)>;
-pub(crate) type InferenceResult<P> = Result<Vec<<P as Predictor>::Output>, <P as Predictor>::Error>;
-type JobSender<P> = Sender<WorkerBuffer<P>>;
-/// Reports the outcome of a worker's first predictor build to `get_batcher`.
-pub(crate) type StartAckSender<E> = Sender<Result<(), StartupError<E>>>;
 
 // One batch queued while one runs on the inference thread. When both slots are taken, the
 // accumulator waits in `reserve`, its request channel fills, and the router moves on to other
 // workers.
 const JOB_QUEUE_DEPTH: usize = 1;
-
-// Far out timeout for when a user specifies Duration::MAX as a batch timeout.
-// This is a valid design choice by a user: only perform inference once the batch size is reached.
-const ONE_YEAR: Duration = Duration::from_secs(24 * 60 * 60 * 365);
-
-#[derive(PartialEq)]
-enum BatchEarlyReturnType {
-    Crash,
-    Shutdown,
-}
-
-/// How accumulating a batch ended.
-enum BatchStatus<P: Predictor> {
-    /// The batch is ready to hand to the inference thread.
-    Ready {
-        buffer: WorkerBuffer<P>,
-        trigger: BatchTrigger,
-    },
-    /// All requests are flushed back to the caller as Err when the batch cannot be processed
-    /// successfully. This will be due to a predictor crash.
-    Flushed,
-    /// The request channel closed, so the worker is shutting down. Any requests left in the
-    /// batch were already cancelled, since a live request holds a handle that keeps the channel
-    /// open.
-    ///
-    /// Also occurs when the predictor crashes, but no requests have been queued.
-    /// To a caller, it means that work cannot continue on this worker, either due to a graceful
-    /// or forced shutdown.
-    Exit,
-}
-
-/// How handing a ready batch to the inference thread ended.
-enum BatchHandoffResult {
-    /// The batch is in the job channel.
-    Sent,
-    /// The predictor stopped being `Alive` while the batch waited for the job slot, so the batch
-    /// and every request waiting in the request channel were failed with `InternalError`.
-    Flushed,
-    /// The job channel's receiver is gone: the inference thread has exited, either because its
-    /// predictor is `Dead` or because it panicked outside `predict_batch`.
-    Dead,
-}
 
 /// State the accumulator task holds for its whole lifetime.
 pub(crate) struct InferenceWorker {
@@ -104,13 +58,62 @@ impl InferenceWorker {
         }
     }
 
-    // Reset the inference timeout clock.
-    // Checked add for the case where user defines [Duration::MAX], which is a valid configuration.
-    fn reset_next_inf(&self, ts: &mut Instant) {
-        let now = Instant::now();
-        *ts = now
-            .checked_add(self.state.timeout())
-            .unwrap_or(now + ONE_YEAR);
+    fn clone_state(&self) -> WorkerState {
+        self.state.clone()
+    }
+
+    fn clone_obs(&self) -> Option<Arc<dyn BatcherMetrics>> {
+        self.obs.clone()
+    }
+
+    #[inline]
+    fn batch_timeout(&self) -> Duration {
+        self.state.timeout()
+    }
+
+    #[inline]
+    fn batch_size(&self) -> u32 {
+        self.state.batch_size()
+    }
+
+    #[inline]
+    fn set_worker_state(&self, state: WorkerStatus) {
+        self.state.set_worker_state(state)
+    }
+
+    #[inline]
+    fn get_predictor_state(&self) -> PredictorStatus {
+        self.state.get_predictor_state()
+    }
+
+    #[inline]
+    fn set_predictor_busy(&self) {
+        self.state.set_predictor_busy()
+    }
+
+    #[inline]
+    fn increment_len(&self) {
+        self.state.increment_len()
+    }
+
+    #[inline]
+    fn reset_batch_len(&self, len: u64) {
+        self.state.reset_batch_len(len)
+    }
+
+    #[inline]
+    fn trigger_preferred_batch(&self, buffer_size: usize) -> Option<PreferredBatchSize> {
+        if self.state.get_predictor_idle() {
+            self.preferred_batch_sizes()
+                .is_preferred_size_met(buffer_size)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn preferred_batch_sizes(&self) -> &PreferredBatchSizes {
+        self.state.preferred_batch_sizes()
     }
 
     fn emit_batch_start(&self, trigger_type: BatchTrigger, batch_size: usize) {
@@ -151,7 +154,7 @@ pub(crate) struct PredictorStartConfig {
 /// as the inference thread.
 pub(crate) struct RunnerHandoff<P: Predictor, E> {
     pub(crate) factory: PredictorFactory<P, E>,
-    pub(crate) start: PredictorStartConfig,
+    pub(crate) start_config: PredictorStartConfig,
     // Acks readiness before returning handle to user.
     pub(crate) ready_tx: StartAckSender<E>,
     // Notifies on shutdown.
@@ -161,28 +164,33 @@ pub(crate) struct RunnerHandoff<P: Predictor, E> {
 fn make_runner<P: Predictor + 'static, E: std::fmt::Debug + Send + 'static>(
     worker: &InferenceWorker,
     handoff: RunnerHandoff<P, E>,
-    predictor_panic_signal: Arc<Notify>,
+    signals: PredictorSignals,
 ) -> JobSender<P> {
     let RunnerHandoff {
         factory,
-        start,
+        start_config,
         ready_tx,
         shutdown_tx,
     } = handoff;
     let (job_tx, job_rx) = channel::<WorkerBuffer<P>>(JOB_QUEUE_DEPTH);
+    let PredictorStartConfig {
+        retries,
+        backoff,
+        max_wait,
+    } = start_config;
+
     spawn_inference_runner(
         InferenceRunnerArgs {
             factory,
             batch_recv: job_rx,
-            worker_state: worker.state.clone(),
+            worker_state: worker.clone_state(),
             worker_id: worker.worker_id,
-            retries: start.retries,
-            backoff: start.backoff,
-            max_wait: start.max_wait,
-            obs: worker.obs.clone(),
+            retries,
+            backoff,
+            max_wait,
+            obs: worker.clone_obs(),
             ready_tx,
-            signal: Arc::clone(&worker.signal),
-            predictor_panic_signal,
+            signals,
         },
         shutdown_tx,
     );
@@ -204,21 +212,29 @@ async fn worker_loop<P: Predictor + 'static, E: std::fmt::Debug + Send + 'static
     info!("Starting accumulator");
     // Metric callbacks are panic safe, but user defined code does run on this thread that may
     // panic.
-    let _panic_guard = PanicGuard::new(worker.state.clone(), Arc::clone(&worker.signal));
-    let cap = worker.state.batch_size() as usize;
+    let _panic_guard = PanicGuard::new(worker.clone_state(), Arc::clone(&worker.signal));
+    let cap = worker.batch_size() as usize;
     let mut next_inf = Instant::now();
-    let mut buffer = WorkerBuffer::new(cap);
-    let predictor_panic_singal = Arc::new(Notify::new());
-    let job_tx = make_runner(&worker, handoff, Arc::clone(&predictor_panic_singal));
+    let mut worker_buffer = WorkerBuffer::new(cap);
+    let signals = PredictorSignals {
+        router_signal: Arc::clone(&worker.signal),
+        idle_signal: Arc::new(Notify::new()),
+        panic_signal: Arc::new(Notify::new()),
+    };
+
+    let mut batch_times = BatchTimes::new();
+
+    let job_tx = make_runner(&worker, handoff, signals.clone());
 
     loop {
         let batch_result = accumulate_next_batch(
             &mut input_receiver,
             &worker,
-            &mut buffer,
+            &mut worker_buffer,
             &mut next_inf,
+            &mut batch_times,
             &job_tx,
-            predictor_panic_singal.as_ref(),
+            &signals,
         )
         .await;
         match batch_result {
@@ -226,12 +242,12 @@ async fn worker_loop<P: Predictor + 'static, E: std::fmt::Debug + Send + 'static
                 let buffer_len = buffer.len();
                 // Set before the handoff, so the router's first pass skips this worker while it
                 // waits for the job slot.
-                worker.state.set_worker_state(WorkerStatus::Running);
+                worker.set_worker_state(WorkerStatus::Running);
                 // Backlog behind the batch that is about to be handed off.
                 worker.emit_queue_depth(&input_receiver);
                 // Waits here while the inference thread is busy and a batch is already queued.
                 let handoff_result =
-                    run_inference(buffer, &job_tx, &worker.state, &mut input_receiver).await;
+                    run_inference(buffer, &job_tx, &worker, &mut input_receiver).await;
                 match handoff_result {
                     BatchHandoffResult::Dead => {
                         // The inference thread is gone. Returning drops the request receiver, so the
@@ -240,7 +256,7 @@ async fn worker_loop<P: Predictor + 'static, E: std::fmt::Debug + Send + 'static
                         // This worker never reports its queue again, so report it empty rather
                         // than leave the gauge at the last backlog.
                         worker.emit_empty_queue();
-                        worker.state.set_worker_state(WorkerStatus::Crashed);
+                        worker.set_worker_state(WorkerStatus::Crashed);
                         return;
                     }
                     // Only a batch that will run reports a trigger.
@@ -254,15 +270,14 @@ async fn worker_loop<P: Predictor + 'static, E: std::fmt::Debug + Send + 'static
                 // handoff between the accumulator and the inference predictor.
                 worker.emit_queue_depth(&input_receiver);
 
-                // The batch was handed off or failed, so the buffer is empty. Signal that this
-                // worker can accept a new batch.
-                worker.state.reset_batch_len();
+                // A batch was handed off or failed, so the buffer size has diverged from state.
+                worker.reset_batch_len(worker_buffer.len() as u64);
             }
             BatchStatus::Flushed => {
                 worker.emit_empty_queue();
                 // Set crashed and exit if the predictor is dead.
-                if worker.state.get_predictor_state() == PredictorStatus::Dead {
-                    worker.state.set_worker_state(WorkerStatus::Crashed);
+                if worker.get_predictor_state() == PredictorStatus::Dead {
+                    worker.set_worker_state(WorkerStatus::Crashed);
                     return;
                 }
             }
@@ -274,33 +289,43 @@ async fn worker_loop<P: Predictor + 'static, E: std::fmt::Debug + Send + 'static
 /// Wait for the first request in a batch.
 /// If the batch cannot continue, then a branch status is returned.
 /// Wakes early when the predictor crashes and is unrecoverable.
+/// Returns early when the buffer is non empty, as a result of a preferred batch size being
+/// scheduled.
 async fn recv_first_request_in_batch<P: Predictor>(
     receiver: &mut InputReceiver<P>,
     worker: &InferenceWorker,
     buffer: &mut WorkerBuffer<P>,
     next_inf: &mut Instant,
+    batch_times: &mut BatchTimes,
     job_tx: &JobSender<P>,
 ) -> Result<(), BatchStatus<P>> {
+    // Buffer might not be empty when a preferred batch size was met in the previous accumulation loop.
+    if !buffer.is_empty() {
+        batch_times.set_deadline(worker.batch_timeout(), next_inf);
+        return Ok(());
+    }
+
     select! {
         user_input = receiver.recv() => {
-            if let Some((request, sender)) = user_input {
+            if let Some(msg) = user_input {
                 debug!("Received first item in batch, starting timer");
                 worker.notify_one();
-                buffer.push(request, sender);
-                worker.state.increment_len();
-                worker.reset_next_inf(next_inf);
+                buffer.push(msg);
+                worker.increment_len();
+                batch_times.start();
+                batch_times.set_deadline(worker.batch_timeout(), next_inf);
                 Ok(())
             } else {
                 debug!("Receiver closed, setting state to WorkerStatus::Exit");
                 // None indicates the channel is closed. In this case set the state to exit.
-                worker.state.set_worker_state(WorkerStatus::Exit);
+                worker.set_worker_state(WorkerStatus::Exit);
                 Err(BatchStatus::Exit)
             }
         }
         // Wake when the predictor is dead due to a crash, leaving the worker in a crashed state.
         _ = job_tx.closed() => {
             worker.emit_empty_queue();
-            worker.state.set_worker_state(WorkerStatus::Crashed);
+            worker.set_worker_state(WorkerStatus::Crashed);
             Err(BatchStatus::Exit)
         }
     }
@@ -309,18 +334,19 @@ async fn recv_first_request_in_batch<P: Predictor>(
 /// Fill a batch based on the defined batch constraints. Returns the
 /// [BatchTrigger] when the batch finishes successfully, and
 /// [BatchEarlyReturnType] when the batch is unable to be filled due to a
-/// predictor crash, or the application is shutting down.
+/// predictor crash, or the application is shutting down, wrapped in [BatchOutcome].
 async fn fill_batch<P: Predictor>(
     receiver: &mut InputReceiver<P>,
     worker: &InferenceWorker,
     buffer: &mut WorkerBuffer<P>,
     next_inf: &Instant,
+    batch_times: &mut BatchTimes,
     job_tx: &JobSender<P>,
-    predictor_panic_signal: &Notify,
-) -> Result<BatchTrigger, BatchEarlyReturnType> {
+    signals: &PredictorSignals,
+) -> BatchOutcome {
     // Batch size 1 is satisfied on first read.
-    if worker.state.batch_size() == 1 {
-        return Ok(BatchTrigger::Capacity);
+    if worker.batch_size() == 1 {
+        return BatchOutcome::EntireBatch(EntireBatchOutcome::Capacity);
     }
 
     let batch_start = Instant::now();
@@ -330,54 +356,72 @@ async fn fill_batch<P: Predictor>(
     tokio::pin!(timer);
 
     loop {
-        // Evaluate the winner between an inference request being queued and the batch timeout.
+        // Evaluate the winner between an inference request being queued, batch timeout, a
+        // singal for either a panic of idle, or the job queue being closed (also may inidcate a
+        // crash).
         select! {
             user_input = receiver.recv() => {
-                if let Some((request, sender)) = user_input {
+                if let Some(msg) = user_input {
                     // Only one requester gets notified when a slot opens.
                     worker.notify_one();
-                    buffer.push(request, sender);
-                    worker.state.increment_len();
+                    buffer.push(msg);
+                    batch_times.record_push(buffer.len(), worker.preferred_batch_sizes());
+                    worker.increment_len();
 
                     // Check the batch size condition to trigger inference.
-                    if buffer.len() == (worker.state.batch_size() as usize) {
+                    if buffer.len() == (worker.batch_size() as usize) {
                         debug!("batch triggered by size in {} milliseconds",
                         batch_start.elapsed().as_millis());
-                        return Ok(BatchTrigger::Capacity);
+                        return BatchOutcome::EntireBatch(EntireBatchOutcome::Capacity);
+                    }
+
+                    // Check for a preferred batch size.
+                    if let Some(p_size) = worker.trigger_preferred_batch(buffer.len()) {
+                        return BatchOutcome::PreferredSize(p_size)
                     }
 
                 } else {
-                    worker.state.set_worker_state(WorkerStatus::Exit);
-                    return Err(BatchEarlyReturnType::Shutdown);
+                    worker.set_worker_state(WorkerStatus::Exit);
+                    return BatchOutcome::EarlyExit(BatchEarlyReturnType::Shutdown);
                 };
             }
             _ = &mut timer => {
                 debug!("batch triggered by timeout with {} items", buffer.len());
-                return Ok(BatchTrigger::Timeout);
+                return BatchOutcome::EntireBatch(EntireBatchOutcome::Timeout);
             }
             // The inference thread exited (its predictor is Dead), so this batch can never run.
             // End it now so its requests fail straight away rather than at the batch timeout.
-            _ = job_tx.closed() => return Err(BatchEarlyReturnType::Crash),
+            _ = job_tx.closed() => return BatchOutcome::EarlyExit(BatchEarlyReturnType::Crash),
             // The predictor panicked.
-            _ = predictor_panic_signal.notified() => {
+            _ = signals.panic_signal.notified() => {
                 // Handle spurious wakeup OR a very fast rebuild, which could happen for small
                 // models or cheap model state.
-                if worker.state.get_predictor_state() != PredictorStatus::Alive {
-                    return Err(BatchEarlyReturnType::Crash);
+                if worker.get_predictor_state() != PredictorStatus::Alive {
+                    return BatchOutcome::EarlyExit(BatchEarlyReturnType::Crash);
                 }
             }
-
+            // When the predictor is idle and a preferred size is met.
+            _ = signals.idle_signal.notified() => {
+                // Only submit the batch if the predictor is still idle and a batch size is
+                // currently met.
+                if let Some(p_size) = worker.trigger_preferred_batch(buffer.len()) {
+                    return BatchOutcome::PreferredSize(p_size)
+                }
+            }
         }
     }
 }
 
 /// Accumulate the next batch of inference data.
-/// Starts timer for the batch upon receiving the first record for the batch.
+/// Starts timer for the batch upon receiving the first record for the batch or when the buffer
+/// already has requests queued, from the oldest queued request.
 ///
-/// The batch ends when it is full, its timeout fires, or the inference thread exits. It is then
-/// returned as [`BatchStatus::Ready`], or failed and reported as [`BatchStatus::Flushed`] if the
-/// batch is not successfully filled. Returns [`BatchStatus::Exit`], with the state set to Exit, when the
-/// request channel closes. `buffer` is left empty in every case.
+/// The batch ends when it is full, its timeout fires, the inference thread exits, or a preferred
+/// batch size is satisfied when the predictor goes idle. It is then returned as [`BatchStatus::Ready`],
+/// or failed and reported as [`BatchStatus::Flushed`] if the batch is not successfully filled. Returns
+/// [`BatchStatus::Exit`], with the state set to Exit, when the request channel closes. `buffer` is
+/// left empty in every case except a preferred-size split, which leaves the requests past the
+/// preferred size in `buffer` as the start of the next batch.
 ///
 /// [`BatchStatus::Exit`] may also be returned when the predictor crashes.
 #[must_use]
@@ -386,12 +430,14 @@ async fn accumulate_next_batch<P: Predictor + 'static>(
     worker: &InferenceWorker,
     buffer: &mut WorkerBuffer<P>,
     next_inf: &mut Instant,
+    batch_times: &mut BatchTimes,
     job_tx: &JobSender<P>,
-    predictor_panic_signal: &Notify,
+    signals: &PredictorSignals,
 ) -> BatchStatus<P> {
-    // Wait for first item in batch to start batch timer.
+    // Wait for first item in batch to start batch timer or resumes from leftover inference
+    // requests.
     if let Err(status) =
-        recv_first_request_in_batch(receiver, worker, buffer, next_inf, job_tx).await
+        recv_first_request_in_batch(receiver, worker, buffer, next_inf, batch_times, job_tx).await
     {
         return status;
     }
@@ -401,27 +447,28 @@ async fn accumulate_next_batch<P: Predictor + 'static>(
         worker,
         buffer,
         next_inf,
+        batch_times,
         job_tx,
-        predictor_panic_signal,
+        signals,
     )
     .await;
-
-    match batch_outcome {
-        Ok(trigger) => {
-            let live_buffer = buffer.swap_replace();
-            BatchStatus::Ready {
-                buffer: live_buffer,
-                trigger,
-            }
+    let (ready, trigger) = match batch_outcome {
+        BatchOutcome::EntireBatch(trigger) => (buffer.swap_replace(), trigger.into()),
+        BatchOutcome::PreferredSize(outcome) => {
+            batch_times.split(outcome.size_idx);
+            (buffer.take_front(outcome.size), outcome.into())
         }
-        Err(early_return_reason) => {
-            handle_batch_early_exit(worker, receiver, buffer, early_return_reason)
+        BatchOutcome::EarlyExit(early_return_reason) => {
+            return handle_batch_early_exit(worker, receiver, buffer, early_return_reason);
         }
+    };
+    BatchStatus::Ready {
+        buffer: ready,
+        trigger,
     }
 }
 
 /// Handle the case where a batch cannot be successfully completed.
-///
 /// The behavior diverges between a shutdown and a crash, and different statuses are reported back
 /// upstream.
 #[inline]
@@ -434,7 +481,7 @@ fn handle_batch_early_exit<P: Predictor>(
     if exit_type == BatchEarlyReturnType::Crash {
         debug!("Inference worker crashed draining the receiver and dispatching errors");
         handle_crashed_inf(receiver, buffer);
-        worker.state.reset_batch_len();
+        worker.reset_batch_len(buffer.len() as u64);
         BatchStatus::Flushed
     } else {
         debug!("Batch closed early due to shutdown");
@@ -448,8 +495,8 @@ fn handle_batch_early_exit<P: Predictor>(
 fn handle_crashed_inf<P: Predictor>(receiver: &mut InputReceiver<P>, buffer: &mut WorkerBuffer<P>) {
     // Drain the receiver. New requests are not routed here while the predictor is not `Alive`,
     // so this only catches requests routed before it went down.
-    while let Ok((inp, sender)) = receiver.try_recv() {
-        buffer.push(inp, sender);
+    while let Ok(msg) = receiver.try_recv() {
+        buffer.push(msg);
     }
     let batch = buffer.swap_replace();
     let (_, senders) = batch.split();
@@ -469,7 +516,7 @@ fn handle_crashed_inf<P: Predictor>(receiver: &mut InputReceiver<P>, buffer: &mu
 async fn run_inference<P: Predictor>(
     mut buffer: WorkerBuffer<P>,
     job_sender: &JobSender<P>,
-    state: &WorkerState,
+    worker: &InferenceWorker,
     recv: &mut InputReceiver<P>,
 ) -> BatchHandoffResult {
     if buffer.is_empty() {
@@ -482,12 +529,15 @@ async fn run_inference<P: Predictor>(
     };
 
     // Ensure the predictor is still alive.
-    if state.get_predictor_state() != PredictorStatus::Alive {
+    if worker.get_predictor_state() != PredictorStatus::Alive {
         drop(permit);
         handle_crashed_inf(recv, &mut buffer);
         return BatchHandoffResult::Flushed;
     };
 
+    // Claim the predictor before sending the batch.
+    // Prevents a fast batch setting the predictor back to idle.
+    worker.set_predictor_busy();
     // Only send when alive.
     permit.send(buffer);
     BatchHandoffResult::Sent

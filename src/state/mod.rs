@@ -1,4 +1,7 @@
-use crate::{config::InnerConfig, pool::FunnelMessage};
+use crate::{
+    config::InnerConfig,
+    types::{FunnelMessage, PreferredBatchSizes},
+};
 use std::{
     sync::Arc,
     sync::atomic::{AtomicU8, AtomicU64, Ordering},
@@ -8,6 +11,8 @@ use tokio::sync::mpsc::{Sender, error::TrySendError};
 
 // Mask the state bits to get the batch len.
 const BATCH_LEN_MASK: u64 = !(0b11_u64 << 62);
+// MSB of the predictor state atomic is the idle bit.
+const PREDICTOR_IDLE_MASK: u8 = 0b1_u8 << 7;
 
 /// Result type to signal to caller if pushing a work unit on the queue was successful.
 pub(crate) enum QueuePushResult<Input, Output, Error>
@@ -53,6 +58,7 @@ pub enum WorkerStatus {
 }
 
 impl WorkerStatus {
+    #[inline]
     fn from_u8(state: u8) -> WorkerStatus {
         match state {
             worker_codes::WAITING => WorkerStatus::Waiting,
@@ -63,6 +69,7 @@ impl WorkerStatus {
         }
     }
 
+    #[inline]
     fn to_u8(self) -> u8 {
         match self {
             Self::Waiting => worker_codes::WAITING,
@@ -106,6 +113,7 @@ pub enum PredictorStatus {
 }
 
 impl PredictorStatus {
+    #[inline]
     fn from_u8(state: u8) -> PredictorStatus {
         match state {
             predictor_codes::ALIVE => Self::Alive,
@@ -115,6 +123,7 @@ impl PredictorStatus {
         }
     }
 
+    #[inline]
     fn to_u8(self) -> u8 {
         self as u8
     }
@@ -144,15 +153,19 @@ struct WorkerStateInner {
     worker_state: AtomicU64,
     // State of the predictor represented as a single byte.
     // Maps to PredictorStatus codes.
+    // MSB stores the idle flag, idle determines if a predictor is waiting for work.
     predictor_state: AtomicU8,
     config: InnerConfig,
 }
 
 impl WorkerStateInner {
+    #[inline]
     fn new(config: InnerConfig) -> WorkerStateInner {
         WorkerStateInner {
             worker_state: AtomicU64::new(0_u64),
-            predictor_state: AtomicU8::new(0_u8),
+            // Set idle at start.
+            // State bits are Self::Alive, idle flag is set.
+            predictor_state: AtomicU8::new(PREDICTOR_IDLE_MASK),
             config,
         }
     }
@@ -162,6 +175,7 @@ impl WorkerStateInner {
     /// so a load then a store is OK here, as nobody else is mutating this value.
     ///
     /// If another write is ever added, this needs to be a CAS loop.
+    #[inline]
     fn set_worker_state(&self, state: WorkerStatus) {
         let state_key: u8 = state.to_u8();
         let state_bits = u64::from(state_key) << 62;
@@ -173,18 +187,63 @@ impl WorkerStateInner {
         self.worker_state.store(new_state, Ordering::Release);
     }
 
+    #[inline]
     fn set_predictor_state(&self, state: PredictorStatus) {
-        let state = state.to_u8();
-        self.predictor_state.store(state, Ordering::Release);
+        let state_bits = state.to_u8();
+        match state {
+            PredictorStatus::Alive => {
+                self.predictor_state
+                    .update(Ordering::Release, Ordering::Acquire, |current| {
+                        (current & PREDICTOR_IDLE_MASK) | state_bits
+                    });
+            }
+            _ => self.predictor_state.store(state_bits, Ordering::Release),
+        }
     }
 
+    #[inline]
     fn get_predictor_state(&self) -> PredictorStatus {
-        let state_key = self.predictor_state.load(Ordering::Acquire);
-        // Ignore length bits to evaluate state.
+        let state_key = self.predictor_state.load(Ordering::Acquire) & !PREDICTOR_IDLE_MASK;
+        // Ignore idle bit to evaluate state.
         PredictorStatus::from_u8(state_key)
     }
 
+    /// Set the predictor to idle to broadcast that the predictor is waiting for work.
+    /// Returns the result of the bit flip. If the result is not successful, then the predictor is
+    /// not alive..
+    #[inline]
+    fn set_predictor_idle(&self) -> bool {
+        self.predictor_state
+            .try_update(Ordering::Release, Ordering::Acquire, |current| {
+                let masked_current = current & !PREDICTOR_IDLE_MASK;
+                if masked_current == predictor_codes::ALIVE {
+                    Some(masked_current | PREDICTOR_IDLE_MASK)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+    }
+
+    /// Set the predictor idle flag off, indicating the predictor is currently performing inference
+    /// work or was set busy by the accumulator after sending a work unit (a batch).
+    #[inline]
+    fn set_predictor_busy(&self) {
+        self.predictor_state
+            .fetch_and(!PREDICTOR_IDLE_MASK, Ordering::Release);
+    }
+
+    /// Get the idle flag for the predictor, determining if the predictor is working on a inference batch.
+    #[inline]
+    fn get_predictor_idle(&self) -> bool {
+        let state_bits = self.predictor_state.load(Ordering::Acquire);
+        let state = PredictorStatus::from_u8(state_bits & !PREDICTOR_IDLE_MASK);
+        // Idle flag is meaningless when the predictor is not alive.
+        state == PredictorStatus::Alive && (state_bits & PREDICTOR_IDLE_MASK) != 0_u8
+    }
+
     /// Get a snapshot of the current workers state.
+    #[inline]
     fn snapshot(&self) -> WorkerSnapshot {
         let worker_state = self.worker_state.load(Ordering::Acquire);
         let worker_status: WorkerStatus = WorkerStatus::from_u8((worker_state >> 62) as u8);
@@ -199,8 +258,10 @@ impl WorkerStateInner {
     }
 
     // Only set alive when the current state is rebuilding.
+    #[inline]
     fn set_alive_after_rebuild(&self) -> Result<u8, u8> {
-        let alive = PredictorStatus::Alive.to_u8();
+        // Predictor is idle after a rebuild.
+        let alive = PredictorStatus::Alive.to_u8() | PREDICTOR_IDLE_MASK;
         let rebuilding = PredictorStatus::Rebuilding.to_u8();
         self.predictor_state.compare_exchange(
             rebuilding,
@@ -210,8 +271,9 @@ impl WorkerStateInner {
         )
     }
 
-    fn reset_batch_len(&self) {
-        self.worker_state.store(0_u64, Ordering::Release);
+    #[inline]
+    fn reset_batch_len(&self, size: u64) {
+        self.worker_state.store(size, Ordering::Release);
     }
 
     /// Determines if the worker can accept work now.
@@ -220,6 +282,7 @@ impl WorkerStateInner {
     ///
     /// The room-in-the-batch check covers an accumulator whose batch is full but that has not yet
     /// signaled it by setting `Running`.
+    #[inline]
     pub(crate) fn can_accept_primary(&self) -> bool {
         let snapshot = self.snapshot();
         snapshot.worker_status == WorkerStatus::Waiting
@@ -229,6 +292,7 @@ impl WorkerStateInner {
 
     /// Determines if a worker can accept work soon, as a fallback.
     /// True when both the accumulator and the predictor are healthy.
+    #[inline]
     pub(crate) fn can_accept_secondary(&self) -> bool {
         let snapshot = self.snapshot();
         !matches!(
@@ -238,8 +302,14 @@ impl WorkerStateInner {
     }
 
     /// Signals if the predictor is currently being rebuilt.
+    #[inline]
     pub(crate) fn is_rebuilding(&self) -> bool {
         self.snapshot().predictor_status == PredictorStatus::Rebuilding
+    }
+
+    #[inline]
+    fn preferred_batch_sizes(&self) -> &PreferredBatchSizes {
+        &self.config.preferred_batch_sizes
     }
 }
 
@@ -250,6 +320,7 @@ pub(crate) struct WorkerState {
 }
 
 impl Clone for WorkerState {
+    #[inline]
     fn clone(&self) -> Self {
         let inner = Arc::clone(&self.inner);
         Self { inner }
@@ -258,67 +329,102 @@ impl Clone for WorkerState {
 
 // Delegate to the inner methods.
 impl WorkerState {
+    #[inline]
     pub(crate) fn new(config: InnerConfig) -> WorkerState {
         let inner = Arc::new(WorkerStateInner::new(config));
 
         WorkerState { inner }
     }
 
+    #[inline]
     pub(crate) fn batch_size(&self) -> u32 {
         self.inner.config.batch_size
     }
 
+    #[inline]
     pub(crate) fn timeout(&self) -> Duration {
         self.inner.config.timeout
     }
 
+    #[inline]
     pub(crate) fn increment_len(&self) {
         // Stricter ordering given moving parts.
         self.inner.worker_state.fetch_add(1_u64, Ordering::Release);
     }
 
+    #[inline]
     pub(crate) fn set_dead(&self) {
         self.set_predictor_state(PredictorStatus::Dead);
     }
 
+    #[inline]
     pub(crate) fn set_worker_state(&self, state: WorkerStatus) {
         self.inner.set_worker_state(state);
     }
 
+    #[inline]
     pub(crate) fn set_alive_after_rebuild(&self) -> Result<u8, u8> {
         self.inner.set_alive_after_rebuild()
     }
 
+    #[inline]
     pub(crate) fn set_predictor_state(&self, state: PredictorStatus) {
         self.inner.set_predictor_state(state);
     }
 
+    #[inline]
     pub(crate) fn get_predictor_state(&self) -> PredictorStatus {
         self.inner.get_predictor_state()
     }
 
+    #[inline]
+    pub(crate) fn set_predictor_idle(&self) -> bool {
+        self.inner.set_predictor_idle()
+    }
+
+    #[inline]
+    pub(crate) fn get_predictor_idle(&self) -> bool {
+        self.inner.get_predictor_idle()
+    }
+
+    #[inline]
+    pub(crate) fn set_predictor_busy(&self) {
+        self.inner.set_predictor_busy()
+    }
+
+    #[inline]
     pub(crate) fn can_accept_primary(&self) -> bool {
         self.inner.can_accept_primary()
     }
 
+    #[inline]
     pub(crate) fn can_accept_secondary(&self) -> bool {
         self.inner.can_accept_secondary()
     }
 
+    #[inline]
     pub(crate) fn is_rebuilding(&self) -> bool {
         self.inner.is_rebuilding()
+    }
+
+    #[inline]
+    pub(crate) fn preferred_batch_sizes(&self) -> &PreferredBatchSizes {
+        self.inner.preferred_batch_sizes()
     }
 
     /// Get a snapshot of the worker state.
     ///
     /// Provides a `WorkerSnapshot`, which provides the current state and the length of the batch being built.
+    #[inline]
     pub(crate) fn snapshot(&self) -> WorkerSnapshot {
         self.inner.snapshot()
     }
 
-    // Resetting the batch len to 0 also puts the worker state back to Waiting.
-    pub(crate) fn reset_batch_len(&self) {
-        self.inner.reset_batch_len()
+    // Resetting the batch len also puts the worker state back to Waiting.
+    // Any size will have the two MSBs as 0, so the state is reverted to waiting.
+    #[inline]
+    pub(crate) fn reset_batch_len(&self, size: u64) {
+        self.inner.reset_batch_len(size)
     }
 }
 
@@ -341,6 +447,7 @@ where
     Output: Send + 'static,
     Error: std::error::Error + Send + Sync + 'static,
 {
+    #[inline]
     pub(crate) fn new(
         state: WorkerState,
         worker_queue: Sender<FunnelMessage<Input, Output, Error>>,
@@ -351,19 +458,23 @@ where
         }
     }
 
+    #[inline]
     pub(crate) fn can_accept_primary(&self) -> bool {
         self.state.can_accept_primary()
     }
 
+    #[inline]
     pub(crate) fn can_accept_secondary(&self) -> bool {
         self.state.can_accept_secondary()
     }
 
+    #[inline]
     pub(crate) fn is_rebuilding(&self) -> bool {
         self.state.is_rebuilding()
     }
 
     /// Get a snapshot of the worker state.
+    #[inline]
     pub(crate) fn snapshot(&self) -> WorkerSnapshot {
         self.state.snapshot()
     }

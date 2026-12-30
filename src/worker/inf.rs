@@ -1,17 +1,18 @@
-use super::{StartAckSender, buffer::WorkerBuffer, dispatch, panic_guard::PanicGuard};
+use super::{buffer::WorkerBuffer, dispatch, panic_guard::PanicGuard, signal::PredictorSignals};
 use crate::{
     error::StartupError,
     observability::{BatcherMetrics, InfBatchMetrics, construct_panic_message, emitters},
     predictor::{Predictor, PredictorFactory},
     shutdown::ShutdownSender,
     state::{PredictorStatus, WorkerState},
+    types::StartAckSender,
 };
 use std::{
     sync::Arc,
     thread::Builder,
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, mpsc::Receiver};
+use tokio::sync::mpsc::Receiver;
 use tracing::{debug, error, info, info_span, trace, warn};
 
 // Type alias for the receiver where work is passed from the accumulator.
@@ -28,8 +29,7 @@ pub(super) struct InferenceRunnerArgs<P: Predictor, E> {
     pub(super) max_wait: Duration,
     pub(super) obs: Option<Arc<dyn BatcherMetrics>>,
     pub(super) ready_tx: StartAckSender<E>,
-    pub(super) signal: Arc<Notify>,
-    pub(super) predictor_panic_signal: Arc<Notify>,
+    pub(super) signals: PredictorSignals,
 }
 
 fn backoff_schedule(
@@ -133,7 +133,7 @@ fn spawn_predictor<P: Predictor, E: std::fmt::Debug>(
     Err(last_failure)
 }
 
-/// Start the inferencer runner thread.
+/// Start the inference runner thread.
 pub(super) fn spawn_inference_runner<
     P: Predictor + 'static,
     E: std::fmt::Debug + Send + 'static,
@@ -186,14 +186,13 @@ fn inference_runner<P: Predictor, E: std::fmt::Debug>(args: InferenceRunnerArgs<
         max_wait,
         obs,
         ready_tx,
-        signal,
-        predictor_panic_signal,
+        signals,
     } = args;
 
     // Panics in predict_batch, the factory and the metrics callbacks are caught where they happen.
-    // Any other panic on this thread is a bug in this crate: it ends the thread, and the guard then
-    // marks the predictor Dead.
-    let _panic_guard = PanicGuard::new(worker_state.clone(), Arc::clone(&signal));
+    // Any other panic on this thread is a bug in this crate or in user defined code (Drop, ..).
+    // It ends the thread, and the guard then marks the predictor Dead.
+    let _panic_guard = PanicGuard::new(worker_state.clone(), Arc::clone(&signals.router_signal));
 
     let _span = info_span!("batchinf_inference", worker_id).entered();
     info!("Starting Predictor thread");
@@ -247,11 +246,15 @@ fn inference_runner<P: Predictor, E: std::fmt::Debug>(args: InferenceRunnerArgs<
 
     // `blocking_recv` is fine here: this is a dedicated OS thread, not a runtime thread.
     while let Some(mut buffer) = batch_recv.blocking_recv() {
+        worker_state.set_predictor_busy();
         // Filter out any canceled (timed out) requests.
         buffer.filter_canceled();
 
-        // All request have been canceled.
+        // All requests have been cancelled.
         if buffer.is_empty() {
+            if worker_state.set_predictor_idle() {
+                signals.idle_signal.notify_one();
+            }
             continue;
         }
         trace!("Running inference on predictor");
@@ -274,7 +277,7 @@ fn inference_runner<P: Predictor, E: std::fmt::Debug>(args: InferenceRunnerArgs<
                 // Mark the predictor as rebuilding, so new requests are routed elsewhere.
                 worker_state.set_predictor_state(PredictorStatus::Rebuilding);
 
-                predictor_panic_signal.notify_one();
+                signals.panic_signal.notify_one();
 
                 // Emit a worker panic.
                 emitters::emit_worker_panic(obs.clone());
@@ -313,7 +316,7 @@ fn inference_runner<P: Predictor, E: std::fmt::Debug>(args: InferenceRunnerArgs<
                         worker_state.set_dead();
 
                         // Allows requesters to get a `NoAvailableWorkers`.
-                        signal.notify_waiters();
+                        signals.router_signal.notify_waiters();
                         return;
                     }
                 };
@@ -334,18 +337,24 @@ fn inference_runner<P: Predictor, E: std::fmt::Debug>(args: InferenceRunnerArgs<
                 }
 
                 // This worker can accept work again.
-                signal.notify_waiters();
+                signals.router_signal.notify_waiters();
+                signals.idle_signal.notify_one();
                 continue;
             }
         };
 
         trace!("Inference successful, returning results to waiters");
         dispatch::send_output::<P>(inf_result, senders, metrics, obs.clone());
+
+        // Notify the accumulator thread that the predictor is now idle waiting for work.
+        // Only notify when the predictor was previously set to Alive.
+        if worker_state.set_predictor_idle() {
+            signals.idle_signal.notify_one()
+        }
     }
 }
 
 /// Perform inference on a batch by calling the user defined batch inference method.
-///
 /// Captures inference latency and batch size for metric emission.
 fn predict<P: Predictor>(
     predictor: &mut P,

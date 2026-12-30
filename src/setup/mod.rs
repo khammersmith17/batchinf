@@ -4,11 +4,12 @@ use crate::{
     config::InnerConfig,
     error::StartupError,
     observability,
-    pool::{FunnelMessage, WorkerPool},
+    pool::WorkerPool,
     predictor::{Predictor, PredictorFactory},
     shutdown::shutdown_channel,
     state::{WorkerRef, WorkerState},
-    worker::{InferenceWorker, InputReceiver, PredictorStartConfig, RunnerHandoff, run_worker},
+    types::{FunnelMessage, InputReceiver},
+    worker::{InferenceWorker, PredictorStartConfig, RunnerHandoff, run_worker},
 };
 use std::{
     sync::Arc,
@@ -127,6 +128,8 @@ async fn collect_acks<E>(
 ///
 /// Returns once every worker has built its predictor, or as soon as startup fails:
 ///
+/// - [`StartupError::InvalidConfig`] — the config breaks a rule, for example its preferred
+///   batch sizes are not in ascending order. Checked before any worker is started.
 /// - [`StartupError::WorkerStartFailure`] — a worker's factory returned `Err` on its last
 ///   attempt. Carries that error.
 /// - [`StartupError::WorkerStartPanic`] — a worker's factory panicked on its last attempt.
@@ -148,15 +151,21 @@ pub async fn get_batcher<P: Predictor + 'static, E: std::fmt::Debug + Send + 'st
             "Predictor::Input cannot be zero sized"
         );
     }
+    // Reject an invalid config before any worker is started.
+    config.validate()?;
     let start_ts = Instant::now();
     let pool_size = config.pool_size.get();
     let channel_size = config.queue_size.get();
     let observability = config.metrics.clone();
 
-    let conf: InnerConfig = config.clone().into();
-
-    let workers: Vec<WorkerState> = (0..pool_size).map(|_| WorkerState::new(conf)).collect();
-
+    let start_config = PredictorStartConfig {
+        retries: config.worker_start_retries,
+        backoff: config.worker_start_backoff_start,
+        max_wait: config.max_worker_retry_wait,
+    };
+    let startup_timeout = config.startup_timeout;
+    let config: InnerConfig = config.into();
+    let workers: Vec<WorkerState> = (0..pool_size).map(|_| WorkerState::new(config)).collect();
     let signal = Arc::new(Notify::new());
 
     let (inf_workers, worker_refs) = init_worker_ref_pairs::<P>(
@@ -169,19 +178,13 @@ pub async fn get_batcher<P: Predictor + 'static, E: std::fmt::Debug + Send + 'st
     let pool: WorkerPool<P::Input, P::Output, P::Error> =
         WorkerPool::new(worker_refs, Arc::clone(&signal));
 
-    let start = PredictorStartConfig {
-        retries: config.worker_start_retries,
-        backoff: config.worker_start_backoff_start,
-        max_wait: config.max_worker_retry_wait,
-    };
-
     let (start_ack_tx, start_ack_rx) =
         channel::<Result<(), StartupError<E>>>(usize::from(pool_size));
     let (shutdown_tx, shutdown_rx) = shutdown_channel();
     for (w, rx) in inf_workers {
         let handoff = RunnerHandoff {
             factory: Arc::clone(&predictor_factory),
-            start,
+            start_config,
             ready_tx: start_ack_tx.clone(),
             shutdown_tx: Arc::clone(&shutdown_tx),
         };
@@ -196,7 +199,7 @@ pub async fn get_batcher<P: Predictor + 'static, E: std::fmt::Debug + Send + 'st
     collect_acks(
         start_ack_rx,
         pool_size,
-        config.startup_timeout.saturating_sub(consumed),
+        startup_timeout.saturating_sub(consumed),
     )
     .await?;
     Ok(Batchinf::new(pool, observability, shutdown_rx))

@@ -1,3 +1,9 @@
+# 0.2.0
+- Adds `preferred_batch_sizes` to `BatcherConfig`
+    - Define preferred batch sizes less than the batch size configuration, where inference can be scheduled for a batch of one of these sizes when the predictor becomes idle.
+- Adds a `#[non_exhaustive]` annotation to `BatchTrigger`, denoting that batch triggers type may be added in future versions.
+# 0.1.3
+- Observability hook panics are caught, preventing a panic in an observability hook from brining down a worker.
 # 0.1.2
 - Notify callers of failures earlier when a predictor crashes. Queued requests are returned immediately to the caller when the predictor crashes with `BatchinfError::InternalError`.
     - Previously, a batch of inference requests would wait for the `Predictor` to be rebuilt.
