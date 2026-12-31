@@ -58,6 +58,10 @@
 //! behavior. Events from the batching task are inside a `batchinf_accumulator` span, and events from the inference thread inside a
 //! `batchinf_inference` span. Your own `tracing` calls inside [`Predictor::predict_batch`] run in
 //! the inference thread's span too, so they are tagged with the worker as well.
+//! [`BatcherMetrics`] hooks run on a separate metrics thread, inside a `batchinf_metrics` span: a
+//! warning for a hook that panicked carries the `worker_id` of the worker that raised the event,
+//! except for [`on_request_timeout`](BatcherMetrics::on_request_timeout), which comes from the
+//! caller.
 //!
 //! # Quick Start
 //!

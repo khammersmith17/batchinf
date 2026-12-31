@@ -4,7 +4,7 @@ use batchinf::{
     get_batcher,
 };
 use std::{
-    num::{NonZeroU8, NonZeroU32},
+    num::{NonZeroU8, NonZeroU32, NonZeroUsize},
     sync::{
         Arc,
         atomic::AtomicBool,
@@ -529,7 +529,10 @@ async fn test_metrics_without_debug_or_all_hooks() {
 
     let batcher = get_batcher(factory(EchoPredictor), config).await.unwrap();
     assert_eq!(batcher.predict(7).await.unwrap(), 7);
-    assert_eq!(batches.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        wait_for_metric(|| batches.load(Ordering::SeqCst), 1).await,
+        1
+    );
     // `Batchinf` holds the hook too and stays `Debug`.
     let _ = format!("{batcher:?}");
 }
@@ -552,9 +555,10 @@ async fn test_metrics_capacity_trigger() {
         .collect();
     join(handles).await;
 
-    assert_eq!(metrics.capacity_triggers(), 1);
+    // Wait for the expected events first, so the zero counts below are checked after they landed.
+    assert_eq!(wait_for_metric(|| metrics.capacity_triggers(), 1).await, 1);
+    assert_eq!(wait_for_metric(|| metrics.ok_completions(), 1).await, 1);
     assert_eq!(metrics.timeout_triggers(), 0);
-    assert_eq!(metrics.ok_completions(), 1);
     assert_eq!(metrics.err_completions(), 0);
 }
 
@@ -567,9 +571,10 @@ async fn test_metrics_timeout_trigger() {
 
     batcher.predict(1).await.unwrap();
 
-    assert_eq!(metrics.timeout_triggers(), 1);
+    // Wait for the expected events first, so the zero counts below are checked after they landed.
+    assert_eq!(wait_for_metric(|| metrics.timeout_triggers(), 1).await, 1);
+    assert_eq!(wait_for_metric(|| metrics.ok_completions(), 1).await, 1);
     assert_eq!(metrics.capacity_triggers(), 0);
-    assert_eq!(metrics.ok_completions(), 1);
     assert_eq!(metrics.err_completions(), 0);
 }
 
@@ -582,7 +587,7 @@ async fn test_metrics_err_completion() {
 
     let _ = batcher.predict(0).await;
 
-    assert_eq!(metrics.err_completions(), 1);
+    assert_eq!(wait_for_metric(|| metrics.err_completions(), 1).await, 1);
     assert_eq!(metrics.ok_completions(), 0);
 }
 
@@ -605,7 +610,7 @@ async fn test_metrics_request_timeout() {
         matches!(result, Err(BatchinfError::TimeoutError)),
         "expected TimeoutError, got {result:?}"
     );
-    assert_eq!(metrics.request_timeouts(), 1);
+    assert_eq!(wait_for_metric(|| metrics.request_timeouts(), 1).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -803,7 +808,8 @@ async fn test_metrics_batch_trigger_size() {
         .collect();
     join(handles).await;
 
-    assert_eq!(metrics.capacity_triggers(), 1);
+    // The size is stored before the count is incremented, so it is set once the count is.
+    assert_eq!(wait_for_metric(|| metrics.capacity_triggers(), 1).await, 1);
     assert_eq!(
         metrics.last_trigger_size(),
         4,
@@ -842,8 +848,9 @@ async fn test_metrics_queue_depth_emitted() {
 
     // A lone request leaves nothing waiting behind it.
     batcher.predict(0).await.unwrap();
+    // Queue depths are reported on the metrics thread, so wait for one to land.
     assert!(
-        metrics.queue_depth_calls() >= 1,
+        wait_for_metric(|| metrics.queue_depth_calls() >= 1, true).await,
         "on_queue_depth should fire when a batch is dispatched"
     );
     assert_eq!(
@@ -862,6 +869,7 @@ async fn test_metrics_queue_depth_emitted() {
     let results = join(handles).await;
     assert!(results.iter().all(|r| r.is_ok()), "{results:?}");
 
+    wait_for_metric(|| metrics.max_queue_depth() > 0, true).await;
     let max = metrics.max_queue_depth();
     assert!(max > 0, "a backlog should be reported under a burst");
     assert!(
@@ -1077,6 +1085,20 @@ where
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     false
+}
+
+/// Polls `read` until it returns `want`, or gives up after two seconds, and returns the last
+/// value read. Metrics hooks run on the metrics thread, so a count can lag the request that
+/// caused it.
+async fn wait_for_metric<T: PartialEq>(read: impl Fn() -> T, want: T) -> T {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let value = read();
+        if value == want || Instant::now() >= deadline {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 // Echoes its input, or panics on every call when `always_panics` is set.
@@ -2134,6 +2156,11 @@ fn test_config_builder_defaults() {
         config.startup_timeout,
         BatcherConfig::DEFAULT_STARTUP_TIMEOUT
     );
+    assert_eq!(
+        config.metrics_queue_size,
+        BatcherConfig::DEFAULT_METRICS_QUEUE_SIZE
+    );
+    assert_eq!(config.metrics_queue_size.get(), 1024);
     assert!(
         config.preferred_batch_sizes.is_empty(),
         "there should be no preferred batch sizes by default"
@@ -2151,6 +2178,7 @@ fn test_config_builder_overrides() {
         .worker_start_backoff_start(Duration::from_millis(7))
         .max_worker_retry_wait(Duration::from_millis(70))
         .startup_timeout(Duration::from_secs(9))
+        .metrics_queue_size(NonZeroUsize::new(4096).unwrap())
         .build();
 
     assert_eq!(config.batch_size.get(), 8);
@@ -2161,6 +2189,7 @@ fn test_config_builder_overrides() {
     assert_eq!(config.worker_start_backoff_start, Duration::from_millis(7));
     assert_eq!(config.max_worker_retry_wait, Duration::from_millis(70));
     assert_eq!(config.startup_timeout, Duration::from_secs(9));
+    assert_eq!(config.metrics_queue_size.get(), 4096);
 }
 
 // The builder's methods do not consume it: it can be configured step by step from a variable,
@@ -2773,8 +2802,7 @@ async fn test_accumulator_hook_panic_keeps_worker_serving() {
     );
 }
 
-/// Counts its `on_request_timeout` calls and panics in every one. That callback runs on the
-/// caller's task.
+/// Counts its `on_request_timeout` calls and panics in every one.
 #[derive(Default)]
 struct PanicOnRequestTimeout(AtomicU32);
 
@@ -2785,9 +2813,9 @@ impl BatcherMetrics for PanicOnRequestTimeout {
     }
 }
 
-// `on_request_timeout` runs on the caller's task, so a panic in it would unwind through the
-// caller's own future. It must be caught: `predict_with_timeout` still returns `TimeoutError`.
-// The calls run directly on the test task, so an uncaught panic would fail the test.
+// A panic in `on_request_timeout` must not reach the caller: `predict_with_timeout` still returns
+// `TimeoutError`. The hook runs on the metrics thread, so the second call also proves the first
+// panic was caught there rather than ending the thread.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_request_timeout_hook_panic_does_not_reach_the_caller() {
     let metrics = Arc::new(PanicOnRequestTimeout::default());
@@ -2811,7 +2839,7 @@ async fn test_request_timeout_hook_panic_does_not_reach_the_caller() {
         );
     }
     assert_eq!(
-        metrics.0.load(Ordering::SeqCst),
+        wait_for_metric(|| metrics.0.load(Ordering::SeqCst), 2).await,
         2,
         "the callback should have run, and panicked, once per timed out request"
     );
@@ -2821,6 +2849,197 @@ async fn test_request_timeout_hook_panic_does_not_reach_the_caller() {
         snapshot.predictor_status,
         PredictorStatus::Alive,
         "a panicking caller-side callback should not affect the worker: {snapshot:?}"
+    );
+}
+
+/// Blocks the metrics thread in its first `on_request_timeout` call until `released` is set, so a
+/// test can fill the metrics queue. Counts every timeout and worker panic it is told about.
+#[derive(Default)]
+struct JamOnFirstTimeout {
+    /// Set once the first call is blocking, so the metrics thread holds no queued event.
+    blocking: AtomicBool,
+    released: AtomicBool,
+    timeouts: AtomicU32,
+    worker_panics: AtomicU32,
+}
+
+impl JamOnFirstTimeout {
+    /// Waits until the metrics thread is blocked in the first call.
+    async fn wait_until_blocking(&self) {
+        assert!(
+            wait_for_metric(|| self.blocking.load(Ordering::SeqCst), true).await,
+            "the first on_request_timeout call should be blocking the metrics thread"
+        );
+    }
+}
+
+impl BatcherMetrics for JamOnFirstTimeout {
+    fn on_request_timeout(&self) {
+        self.timeouts.fetch_add(1, Ordering::SeqCst);
+        if !self.blocking.swap(true, Ordering::SeqCst) {
+            // Bounded, so a test that never releases fails instead of hanging.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.released.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn on_worker_panic(&self) {
+        self.worker_panics.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A batcher whose metrics queue holds a single event, reporting to `metrics`.
+async fn jammable_batcher<P>(
+    factory: Arc<dyn Fn(u8) -> Result<P, TestError> + Send + Sync>,
+    batch_size: u32,
+    metrics: &Arc<JamOnFirstTimeout>,
+) -> Batchinf<u64, u64, TestError>
+where
+    P: Predictor<Input = u64, Output = u64, Error = TestError> + 'static,
+{
+    get_batcher(
+        factory,
+        // The batch timeout never fires during the test, so a batch goes out only once it is full.
+        config_builder(batch_size, 10_000, 1)
+            .metrics(metrics.clone())
+            .metrics_queue_size(NonZeroUsize::new(1).unwrap())
+            .build(),
+    )
+    .await
+    .unwrap()
+}
+
+// Request timeouts are never dropped, even when the metrics queue is full: they are counted and
+// delivered once the metrics thread catches up. With a queue of one, the first timeout blocks the
+// metrics thread, the second takes the only slot, and the last two find the queue full.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_request_timeouts_are_delivered_when_the_metrics_queue_is_full() {
+    let metrics = Arc::new(JamOnFirstTimeout::default());
+    let batcher = jammable_batcher(factory(EchoPredictor), 8, &metrics).await;
+    let waiter = batcher.shutdown_waiter();
+
+    let time_out = |i: u64| {
+        let b = batcher.clone();
+        async move {
+            let result = b.predict_with_timeout(i, Duration::from_millis(20)).await;
+            assert!(
+                matches!(result, Err(BatchinfError::TimeoutError)),
+                "the batch never fills, so request {i} should time out: {result:?}"
+            );
+        }
+    };
+    time_out(0).await;
+    metrics.wait_until_blocking().await;
+    for i in 1..4 {
+        time_out(i).await;
+    }
+    assert_eq!(
+        metrics.timeouts.load(Ordering::SeqCst),
+        1,
+        "only the first timeout should have reached the hook while the metrics thread is blocked"
+    );
+
+    // Once the hook returns, the metrics thread delivers the counted timeouts after that event,
+    // while the batcher is still running, not only when it shuts down.
+    metrics.released.store(true, Ordering::SeqCst);
+    assert_eq!(
+        wait_for_metric(|| metrics.timeouts.load(Ordering::SeqCst), 4).await,
+        4,
+        "the counted timeouts should be delivered while the batcher is running"
+    );
+
+    drop(batcher);
+    tokio::time::timeout(Duration::from_secs(2), waiter.wait())
+        .await
+        .expect("shutdown should complete");
+
+    assert_eq!(
+        metrics.timeouts.load(Ordering::SeqCst),
+        4,
+        "every timeout should reach the hook exactly once, including the two that found the \
+         queue full"
+    );
+}
+
+// A worker panic is never dropped either, even when the metrics queue is full. Two timeouts jam
+// the queue as above and leave two cancelled requests in the batch. Two more requests fill the
+// batch, it goes out, and the predictor panics while every event the batch raises finds the
+// queue full.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_worker_panic_is_delivered_when_the_metrics_queue_is_full() {
+    let metrics = Arc::new(JamOnFirstTimeout::default());
+    let batcher = jammable_batcher(
+        Arc::new(|_worker_id| {
+            Ok::<_, TestError>(MaybePanicPredictor {
+                always_panics: true,
+            })
+        }),
+        4,
+        &metrics,
+    )
+    .await;
+    let waiter = batcher.shutdown_waiter();
+
+    for i in 0..2u64 {
+        let result = batcher
+            .predict_with_timeout(i, Duration::from_millis(20))
+            .await;
+        assert!(
+            matches!(result, Err(BatchinfError::TimeoutError)),
+            "the batch is not full yet, so request {i} should time out: {result:?}"
+        );
+        if i == 0 {
+            metrics.wait_until_blocking().await;
+        }
+    }
+
+    // Callers are failed after the panic is reported, so it has been counted once these return.
+    let handles: Vec<_> = (10..12u64)
+        .map(|i| {
+            let b = batcher.clone();
+            tokio::spawn(async move { b.predict(i).await })
+        })
+        .collect();
+    let results = tokio::time::timeout(Duration::from_secs(2), join(handles))
+        .await
+        .expect("the batch that panicked should fail promptly");
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r, Err(BatchinfError::InternalError))),
+        "the batch should fail because its predictor panicked: {results:?}"
+    );
+    assert_eq!(
+        metrics.worker_panics.load(Ordering::SeqCst),
+        0,
+        "the panic cannot have reached the hook while the metrics thread is blocked"
+    );
+
+    // Once the hook returns, the metrics thread delivers the counted panic after that event,
+    // while the batcher is still running, not only when it shuts down.
+    metrics.released.store(true, Ordering::SeqCst);
+    assert_eq!(
+        wait_for_metric(|| metrics.worker_panics.load(Ordering::SeqCst), 1).await,
+        1,
+        "the counted panic should be delivered while the batcher is running"
+    );
+
+    drop(batcher);
+    tokio::time::timeout(Duration::from_secs(2), waiter.wait())
+        .await
+        .expect("shutdown should complete");
+
+    assert_eq!(
+        metrics.worker_panics.load(Ordering::SeqCst),
+        1,
+        "the panic should reach the hook even though it found the metrics queue full"
+    );
+    assert_eq!(
+        metrics.timeouts.load(Ordering::SeqCst),
+        2,
+        "both timeouts should reach the hook"
     );
 }
 
@@ -3102,7 +3321,10 @@ async fn test_queue_depth_is_zero_after_a_flush() {
         "every request queued behind the panic should fail with InternalError: {rest:?}"
     );
 
-    // The rebuild is still running, so nothing has been reported since the flush.
+    // The rebuild is still running, so nothing has been reported since the flush. The final 0 is
+    // reported on the metrics thread, so wait for it to land.
+    wait_for_metric(|| metrics.depths().last().copied(), Some(0)).await;
+    wait_for_metric(|| metrics.triggers.load(Ordering::SeqCst), 3).await;
     let depths = metrics.depths();
     assert!(
         depths.contains(&3),
@@ -3194,6 +3416,8 @@ async fn test_failed_rebuild_fails_waiting_requests_and_crashes_worker() {
         "every request after batch A should fail with InternalError: {rest:?}"
     );
 
+    // The final 0 is reported on the metrics thread, so wait for it to land.
+    wait_for_metric(|| metrics.depths().last().copied(), Some(0)).await;
     let depths = metrics.depths();
     assert!(
         depths.contains(&2),
@@ -3488,6 +3712,8 @@ async fn test_first_batch_after_rebuild_waits_for_its_timeout() {
          after {waited:?}"
     );
 
+    // The trigger is reported on the metrics thread, so wait for it to land.
+    wait_for_metric(|| triggers.0.lock().unwrap().len(), before + 1).await;
     let log = triggers.0.lock().unwrap();
     let after_rebuild = &log[before..];
     assert!(
@@ -3545,7 +3771,11 @@ async fn test_batch_at_a_preferred_size_is_sent_when_the_predictor_is_idle() {
         "every request should be served: {results:?}"
     );
 
-    assert_eq!(metrics.preferred_triggers(), 1, "one preferred-size batch");
+    assert_eq!(
+        wait_for_metric(|| metrics.preferred_triggers(), 1).await,
+        1,
+        "one preferred-size batch"
+    );
     assert_eq!(metrics.last_trigger_size(), 4);
     assert_eq!(metrics.capacity_triggers(), 0);
     assert_eq!(metrics.timeout_triggers(), 0);
@@ -3595,6 +3825,8 @@ async fn test_batch_is_split_at_a_preferred_size_when_the_predictor_goes_idle() 
         "every request should be served: {results:?}"
     );
 
+    // Triggers are reported on the metrics thread, so wait for all three to land.
+    wait_for_metric(|| triggers.0.lock().unwrap().len(), 3).await;
     let log = triggers.0.lock().unwrap();
     assert!(
         matches!(
@@ -3673,6 +3905,10 @@ async fn test_leftovers_after_a_split_get_their_own_deadline() {
         "every request should be served: {results:?}"
     );
 
+    // Triggers are reported on the metrics thread, so wait for all three to land. Each entry's
+    // `Instant` is taken in the hook, a little after the trigger itself. That delay can only
+    // lengthen `waited`, so it cannot fail the lower-bound check below.
+    wait_for_metric(|| triggers.0.lock().unwrap().len(), 3).await;
     let log = triggers.0.lock().unwrap();
     let summary: Vec<_> = log
         .iter()
@@ -3735,6 +3971,8 @@ async fn test_burst_forms_the_largest_preferred_batch() {
         "every request should be served: {results:?}"
     );
 
+    // Triggers are reported on the metrics thread, so wait for both to land.
+    wait_for_metric(|| triggers.0.lock().unwrap().len(), 2).await;
     let log = triggers.0.lock().unwrap();
     assert!(
         matches!(
@@ -3859,6 +4097,7 @@ async fn test_preferred_batch_is_sent_straight_after_a_rebuild() {
         "the predictor should finish its rebuild"
     );
 
+    let before = triggers.0.lock().unwrap().len();
     let served = tokio::time::timeout(Duration::from_secs(1), join(send(10..14)))
         .await
         .expect("a preferred batch after a rebuild should not wait for its 10s timeout");
@@ -3867,6 +4106,8 @@ async fn test_preferred_batch_is_sent_straight_after_a_rebuild() {
         "the rebuilt predictor should serve the batch: {served:?}"
     );
 
+    // The trigger is reported on the metrics thread, so wait for it to land.
+    wait_for_metric(|| triggers.0.lock().unwrap().len(), before + 1).await;
     let log = triggers.0.lock().unwrap();
     assert!(
         matches!(log.last(), Some((4, BatchTrigger::PreferredSize))),
@@ -3930,6 +4171,7 @@ async fn test_cancelled_batch_does_not_block_later_preferred_batches() {
 
     // By now batch A has finished and the cancelled batch has been dropped.
     tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = triggers.0.lock().unwrap().len();
     let later = tokio::time::timeout(Duration::from_secs(1), join(send(200..204)))
         .await
         .expect("a preferred batch after a cancelled batch should not wait for its 10s timeout");
@@ -3938,9 +4180,160 @@ async fn test_cancelled_batch_does_not_block_later_preferred_batches() {
         "the later batch should be served: {later:?}"
     );
 
+    // The trigger is reported on the metrics thread, so wait for it to land.
+    wait_for_metric(|| triggers.0.lock().unwrap().len(), before + 1).await;
     let log = triggers.0.lock().unwrap();
     assert!(
         matches!(log.last(), Some((4, BatchTrigger::PreferredSize))),
         "the later batch should go out at the preferred size: {log:?}"
+    );
+}
+
+/// Records every queue duration, with when it was reported relative to `start`.
+struct QueueDurationLog {
+    start: Instant,
+    /// `(reported_at, queued_time)`
+    entries: std::sync::Mutex<Vec<(Duration, Duration)>>,
+}
+
+impl QueueDurationLog {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            start: Instant::now(),
+            entries: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn entries(&self) -> Vec<(Duration, Duration)> {
+        self.entries.lock().unwrap().clone()
+    }
+
+    /// Durations are reported on a task spawned at each handoff, so wait for `count` of them.
+    async fn wait_for(&self, count: usize) -> Vec<(Duration, Duration)> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.entries.lock().unwrap().len() < count && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.entries()
+    }
+}
+
+impl BatcherMetrics for QueueDurationLog {
+    fn on_request_queue_duration(&self, queued_time: Duration) {
+        self.entries
+            .lock()
+            .unwrap()
+            .push((self.start.elapsed(), queued_time));
+    }
+}
+
+// Every request that is handed to the inference thread reports one queue duration, when its own
+// batch is handed off, including the requests left over after a preferred-size split.
+//
+// Same timeline as `test_batch_is_split_at_a_preferred_size_when_the_predictor_goes_idle`:
+// preferred sizes [4, 8], batch size 16, batch timeout 500ms, 200ms per batch. Batch A (4, sent at
+// 0) goes out straight away. Ten requests (sent at 20) are split at 8 when the predictor goes idle
+// at ~200, and the 2 left over go out when their timeout fires at ~520.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_each_request_reports_its_queue_duration_once_at_its_own_handoff() {
+    let durations = QueueDurationLog::new();
+    let batcher = get_batcher(
+        factory(DelayedEchoPredictor {
+            delay: Duration::from_millis(200),
+        }),
+        config_builder(16, 500, 1)
+            .queue_size(NonZeroU32::new(32).unwrap())
+            .preferred_batch_sizes(preferred(&[4, 8]))
+            .metrics(durations.clone())
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    let send = |inputs: std::ops::Range<u64>| -> Vec<_> {
+        inputs
+            .map(|i| {
+                let b = batcher.clone();
+                tokio::spawn(async move { (i, b.predict(i).await) })
+            })
+            .collect()
+    };
+    let mut handles = send(0..4);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    handles.extend(send(100..110));
+    let results = tokio::time::timeout(Duration::from_secs(3), join(handles))
+        .await
+        .expect("every request should be served");
+    assert!(
+        results.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
+        "every request should be served: {results:?}"
+    );
+
+    let entries = durations.wait_for(14).await;
+    assert_eq!(
+        entries.len(),
+        14,
+        "each of the 14 requests should report exactly one queue duration: {entries:?}"
+    );
+
+    // The 2 left over are handed off at ~520, long after the split at ~200, so their durations
+    // must be reported then, and cover about a batch timeout of waiting.
+    let late: Vec<_> = entries
+        .iter()
+        .filter(|(reported_at, _)| *reported_at >= Duration::from_millis(400))
+        .collect();
+    assert_eq!(
+        late.len(),
+        2,
+        "exactly the 2 requests left over after the split should be reported at their own \
+         handoff: {entries:?}"
+    );
+    assert!(
+        late.iter()
+            .all(|(_, queued)| *queued >= Duration::from_millis(450)),
+        "the requests left over should report about a batch timeout of waiting: {late:?}"
+    );
+}
+
+// A queue duration covers the whole wait from when the request was submitted to when its batch is
+// handed off. It is reported for requests whose caller has already given up too, since those
+// show how long the request would have waited.
+//
+// Batch size 8, batch timeout 300ms: two requests are sent, one of them with a 50ms timeout. The
+// batch never fills, so it goes out when its timeout fires, ~300ms after the requests arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_queue_duration_covers_the_wait_including_cancelled_requests() {
+    let durations = QueueDurationLog::new();
+    let batcher = get_batcher(
+        factory(EchoPredictor),
+        config_builder(8, 300, 1).metrics(durations.clone()).build(),
+    )
+    .await
+    .unwrap();
+
+    let b = batcher.clone();
+    let waiting = tokio::spawn(async move { b.predict(1).await });
+    let gave_up = batcher
+        .predict_with_timeout(2, Duration::from_millis(50))
+        .await;
+    assert!(
+        matches!(gave_up, Err(BatchinfError::TimeoutError)),
+        "the request with a 50ms timeout should give up: {gave_up:?}"
+    );
+    assert_eq!(waiting.await.unwrap().unwrap(), 1);
+
+    let entries = durations.wait_for(2).await;
+    assert_eq!(
+        entries.len(),
+        2,
+        "both requests should report a queue duration, including the one that gave up: \
+         {entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|(_, queued)| *queued >= Duration::from_millis(280)
+                && *queued <= Duration::from_millis(500)),
+        "each request should report about the batch timeout of waiting: {entries:?}"
     );
 }

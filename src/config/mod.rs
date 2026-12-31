@@ -1,6 +1,6 @@
 use crate::{error::BatchConfigError, observability::BatcherMetrics, types::PreferredBatchSizes};
 use std::{
-    num::{NonZeroU8, NonZeroU32},
+    num::{NonZeroU8, NonZeroU32, NonZeroUsize},
     sync::Arc,
     time::Duration,
 };
@@ -125,6 +125,13 @@ pub struct BatcherConfig {
     /// Optional metrics hook, called as batches fire and complete. `None` disables metrics. See
     /// [`BatcherMetrics`] for what is reported and the rules an implementation must follow.
     pub metrics: Option<Arc<dyn BatcherMetrics>>,
+    /// Capacity of the queue of metrics events waiting for the metrics thread, which calls the
+    /// [`metrics`](BatcherConfig::metrics) hooks. Events are queued when they happen, without
+    /// waiting, so a hook that falls behind never slows batching or inference. When the queue is
+    /// full, new events are dropped instead, except worker panics and request timeouts, which are
+    /// counted and delivered later. Raise it if your hooks do slow work, such as network export,
+    /// and events are being dropped. Unused when `metrics` is `None`.
+    pub metrics_queue_size: NonZeroUsize,
 }
 
 impl BatcherConfig {
@@ -138,6 +145,8 @@ impl BatcherConfig {
     pub const DEFAULT_MAX_WORKER_RETRY_WAIT: Duration = Duration::from_secs(5);
     /// Default for [`startup_timeout`](BatcherConfig::startup_timeout).
     pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+    /// Default for [`metrics_queue_size`](BatcherConfig::metrics_queue_size).
+    pub const DEFAULT_METRICS_QUEUE_SIZE: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
     /// Starts building a config from the two settings that have no sensible default: how many
     /// requests go into a batch, and how long a partial batch waits before it fires.
@@ -154,6 +163,7 @@ impl BatcherConfig {
     /// | [`max_worker_retry_wait`](BatcherConfigBuilder::max_worker_retry_wait) | 5 s |
     /// | [`startup_timeout`](BatcherConfigBuilder::startup_timeout) | 60 s |
     /// | [`metrics`](BatcherConfigBuilder::metrics) | none, metrics disabled |
+    /// | [`metrics_queue_size`](BatcherConfigBuilder::metrics_queue_size) | 1024 events |
     pub fn builder(batch_size: NonZeroU32, batch_timeout: Duration) -> BatcherConfigBuilder {
         BatcherConfigBuilder {
             batch_size,
@@ -166,6 +176,7 @@ impl BatcherConfig {
             max_worker_retry_wait: Self::DEFAULT_MAX_WORKER_RETRY_WAIT,
             startup_timeout: Self::DEFAULT_STARTUP_TIMEOUT,
             metrics: None,
+            metrics_queue_size: Self::DEFAULT_METRICS_QUEUE_SIZE,
         }
     }
 
@@ -210,6 +221,7 @@ pub struct BatcherConfigBuilder {
     max_worker_retry_wait: Duration,
     startup_timeout: Duration,
     metrics: Option<Arc<dyn BatcherMetrics>>,
+    metrics_queue_size: NonZeroUsize,
 }
 
 impl BatcherConfigBuilder {
@@ -274,6 +286,14 @@ impl BatcherConfigBuilder {
         self
     }
 
+    /// Sets the capacity of the metrics event queue. See [`BatcherConfig::metrics_queue_size`].
+    ///
+    /// If this is not called, the queue holds 1024 events.
+    pub fn metrics_queue_size(&mut self, metrics_queue_size: NonZeroUsize) -> &mut Self {
+        self.metrics_queue_size = metrics_queue_size;
+        self
+    }
+
     /// Builds the config from the current settings. The builder is left unchanged, so it can
     /// be adjusted and used again.
     pub fn build(&self) -> BatcherConfig {
@@ -288,6 +308,7 @@ impl BatcherConfigBuilder {
             max_worker_retry_wait: self.max_worker_retry_wait,
             startup_timeout: self.startup_timeout,
             metrics: self.metrics.clone(),
+            metrics_queue_size: self.metrics_queue_size,
         }
     }
 }

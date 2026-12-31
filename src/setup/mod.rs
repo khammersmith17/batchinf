@@ -47,7 +47,7 @@ type WorkerRefPairs<P> = (
 fn init_worker_ref_pairs<P: Predictor + 'static>(
     state: &[WorkerState],
     channel_size: usize,
-    obs: Option<Arc<dyn observability::BatcherMetrics>>,
+    obs: &observability::MetricsHandle,
     signal: &Arc<Notify>,
 ) -> WorkerRefPairs<P> {
     let mut inf_workers = Vec::with_capacity(state.len());
@@ -156,7 +156,15 @@ pub async fn get_batcher<P: Predictor + 'static, E: std::fmt::Debug + Send + 'st
     let start_ts = Instant::now();
     let pool_size = config.pool_size.get();
     let channel_size = config.queue_size.get();
-    let observability = config.metrics.clone();
+    // Created before the metrics thread, which holds a sender too, so the `ShutdownWaiter` also
+    // waits for every queued metrics event to be delivered.
+    let (shutdown_tx, shutdown_rx) = shutdown_channel();
+    // Starts the metrics thread when metrics are configured. Every clone shares its queue.
+    let observability = observability::MetricsHandle::new(
+        config.metrics.clone(),
+        config.metrics_queue_size,
+        Arc::clone(&shutdown_tx),
+    );
 
     let start_config = PredictorStartConfig {
         retries: config.worker_start_retries,
@@ -168,19 +176,14 @@ pub async fn get_batcher<P: Predictor + 'static, E: std::fmt::Debug + Send + 'st
     let workers: Vec<WorkerState> = (0..pool_size).map(|_| WorkerState::new(config)).collect();
     let signal = Arc::new(Notify::new());
 
-    let (inf_workers, worker_refs) = init_worker_ref_pairs::<P>(
-        &workers,
-        channel_size as usize,
-        observability.clone(),
-        &signal,
-    );
+    let (inf_workers, worker_refs) =
+        init_worker_ref_pairs::<P>(&workers, channel_size as usize, &observability, &signal);
 
     let pool: WorkerPool<P::Input, P::Output, P::Error> =
         WorkerPool::new(worker_refs, Arc::clone(&signal));
 
     let (start_ack_tx, start_ack_rx) =
         channel::<Result<(), StartupError<E>>>(usize::from(pool_size));
-    let (shutdown_tx, shutdown_rx) = shutdown_channel();
     for (w, rx) in inf_workers {
         let handoff = RunnerHandoff {
             factory: Arc::clone(&predictor_factory),

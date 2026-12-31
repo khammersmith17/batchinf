@@ -1,7 +1,12 @@
 # 0.2.0
 - Adds `preferred_batch_sizes` to `BatcherConfig`
     - Define preferred batch sizes less than the batch size configuration, where inference can be scheduled for a batch of one of these sizes when the predictor becomes idle.
-- Adds a `#[non_exhaustive]` annotation to `BatchTrigger`, denoting that batch triggers type may be added in future versions.
+- Adds a `#[non_exhaustive]` annotation to `BatchTrigger`, denoting that additional batch triggers type may be added in future versions.
+- Adds an `on_request_queue_duration` observability hook to `BatcherMetrics` that emits the duration that the request was queued for.
+- Moves observability metric emission from inline to a dedicated emission thread and off the hot path. Related changes:
+    - Add `metrics_queue_size` configuration parameter the `BatcherConfig`, which configures the size of the observability metric emission queue.
+    - Metrics emitted when the queue is full can now be dropped if metrics are published slower than they are generated.
+    - Panic events and request timeout events are preserved, but the worker id is not kept for panics when the full metric is dropped.
 # 0.1.3
 - Observability hook panics are caught, preventing a panic in an observability hook from brining down a worker.
 # 0.1.2

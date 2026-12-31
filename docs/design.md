@@ -231,7 +231,8 @@ Shutdown is driven entirely by ownership by dropping the channels that forward r
     - The same mechanism is used in the `Predictor` thread to signal exit.
 3. Each inference thread finishes any queued batch
     - Then the `watch::Sender` is dropped.
-4. When the last thread exits, the watch channel closes and every `ShutdownWaiter` resolves.
+4. When metrics are configured, the metrics thread holds a `watch::Sender` too. Its event channel closes once every `MetricsHandle` is gone: the `Batchinf` handles, the accumulators and the inference threads. It delivers the events still queued, then drops its sender.
+5. When the last thread exits, the watch channel closes and every `ShutdownWaiter` resolves.
 
 `Batchinf::shutdown_waiter()` returns a cloneable `ShutdownWaiter` holding the `watch::Receiver`. Its lifetime is not coupled to the lifetime of `BatchinfInner`. A user can then await the `watch::Receiver` to gracefully exit.
 
@@ -245,12 +246,17 @@ pub trait BatcherMetrics: Send + Sync + 'static {
     fn on_request_timeout(&self) {}
     fn on_queue_depth(&self, worker_id: u8, queue_depth: usize) {}
     fn on_worker_panic(&self) {}
+    fn on_request_queue_duration(&self, queued_time: Duration) {}
 }
 ```
 
-Hooks run inline — `on_batch_trigger` and `on_queue_depth` on the accumulator task, `on_request_timeout` on the caller's task, the rest on the inference thread — so they must be cheap and non-blocking. A panic in a hook is caught and logged as a warning naming the hook, and that event is dropped. Hooks should still not panic: the default panic hook prints every panic to stderr, and `panic = "abort"` builds cannot catch it.
+Hooks run on one dedicated metrics thread (`batchinf-metrics`), never where the event happens. The accumulators, the inference threads and `Batchinf` each hold a `MetricsHandle`, which `try_send`s a `MetricsEvent` (one variant per hook, carrying its arguments and, for worker events, the `worker_id`) onto a bounded channel. The metrics thread receives with `blocking_recv` and calls the hook. So batching and inference never wait on user metrics code, and a hook may be slow or block without stalling the runtime.
 
-Set with `BatcherConfigBuilder::metrics`. Given it is `Option<Arc<dyn BatcherMetrics>`, it is a no-op when not provided. Also, this leverages the null pointer optimization, given that the `Option<T>` only holds a pointer when `Some`.
+The channel holds `metrics_queue_size` events (default 1024). When it is full, new events are dropped, except `RequestTimeout` and `WorkerPanic`. Those carry no data the hook needs, so on `Full` the handle increments a shared `PendingCounts` counter instead (`Arc<PendingCounts>`, shared by every handle and the metrics thread, one `Relaxed` `fetch_add`). After each event, and once more after its loop ends, the metrics thread takes each count with `swap(0)` and calls the hook that many times. A full queue means the thread has events left to handle, so a count is picked up soon after it is added. In the rare case where the thread empties the queue before the increment lands, the count waits for the next event or for shutdown, so it can be late but is never lost. Counted events can arrive after events that happened later, and a counted panic carries no `worker_id`. Apart from counted events, events from one worker stay in order; events from different workers and callers interleave. Since hooks run after the fact, a metric can lag the request that caused it; the `ShutdownWaiter` covers the metrics thread, so every queued event is delivered before it resolves.
+
+A panic in a hook is caught per call and logged as a warning in a `batchinf_metrics` span, naming the hook and carrying the panic message and `worker_id`; only that call's event is lost. For `on_request_queue_duration`, whose event carries a whole batch's timestamps, each request's call is caught separately. Hooks should still not panic: the default panic hook prints every panic to stderr, and `panic = "abort"` builds cannot catch it.
+
+Set with `BatcherConfigBuilder::metrics`. When it is not set, no metrics thread is started and each `MetricsHandle` holds no sender, so reporting an event is a no-op.
 
 ## Logging
 Logging is configurable by a user. The modes can be found in the README.

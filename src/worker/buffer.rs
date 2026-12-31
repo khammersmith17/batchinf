@@ -1,14 +1,15 @@
 use crate::{
     predictor::Predictor,
-    types::{FunnelMessage, OutputSender},
+    types::{FunnelMessage, InferenceBatch, InputBuffer, QueuedTimeBuffer, SenderBuffer},
 };
 
 /// Buffer for inference input and the senders.
 ///
 /// Inference requests and sender to hand back are element wise pairs.
 pub(crate) struct WorkerBuffer<P: Predictor> {
-    pub(super) sender_buffer: Vec<OutputSender<P>>,
-    pub(super) input_buffer: Vec<P::Input>,
+    sender_buffer: SenderBuffer<P>,
+    input_buffer: InputBuffer<P>,
+    queued_time_buffer: QueuedTimeBuffer,
 }
 
 impl<P: Predictor> WorkerBuffer<P> {
@@ -16,6 +17,7 @@ impl<P: Predictor> WorkerBuffer<P> {
         WorkerBuffer {
             sender_buffer: Vec::with_capacity(cap),
             input_buffer: Vec::with_capacity(cap),
+            queued_time_buffer: Vec::with_capacity(cap),
         }
     }
 
@@ -25,32 +27,16 @@ impl<P: Predictor> WorkerBuffer<P> {
         std::mem::replace(self, WorkerBuffer::new(cap))
     }
 
-    // Filter out the requests that have been canceled in place.
-    // A request may be canceled when using the timeout api or a dropped predict future.
-    #[inline]
-    pub(super) fn filter_canceled(&mut self) {
-        // Single pass and swap remove.
-        let mut i = 0_usize;
-        while i < self.len() {
-            if self.sender_buffer[i].is_closed() {
-                self.swap_remove(i);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    // Swap remove both items in each pair.
-    #[inline]
-    pub(super) fn swap_remove(&mut self, idx: usize) {
-        self.input_buffer.swap_remove(idx);
-        self.sender_buffer.swap_remove(idx);
-    }
-
     pub(super) fn push(&mut self, msg: FunnelMessage<P::Input, P::Output, P::Error>) {
-        let FunnelMessage { input, tx } = msg;
+        let FunnelMessage {
+            input,
+            tx,
+            queue_ts,
+        } = msg;
         self.sender_buffer.push(tx);
         self.input_buffer.push(input);
+        self.queued_time_buffer.push(queue_ts);
+        self.assert_buffer_lengths();
     }
 
     /// Take a subset of a batch when a preferred batch size is satisfied, returning the first
@@ -62,37 +48,51 @@ impl<P: Predictor> WorkerBuffer<P> {
             .extend(self.sender_buffer.drain(batch_size..));
         new.input_buffer
             .extend(self.input_buffer.drain(batch_size..));
+        new.queued_time_buffer
+            .extend(self.queued_time_buffer.drain(batch_size..));
 
         // Replace the current buffer with the new buffer.
         std::mem::replace(self, new)
     }
 
+    fn assert_buffer_lengths(&self) {
+        debug_assert!(
+            self.input_buffer.len() == self.sender_buffer.len()
+                && self.sender_buffer.len() == self.queued_time_buffer.len()
+        );
+    }
+
     // Returns the number of items in the buffer.
     pub(super) fn len(&self) -> usize {
-        debug_assert_eq!(self.input_buffer.len(), self.sender_buffer.len());
+        self.assert_buffer_lengths();
         self.input_buffer.len()
     }
 
     // Returns the capacity of the buffer.
     #[inline]
     fn cap(&self) -> usize {
-        debug_assert_eq!(self.input_buffer.capacity(), self.sender_buffer.capacity());
+        self.assert_buffer_lengths();
         self.input_buffer.capacity()
     }
 
     // Returns true if the buffer is empty.
     pub(super) fn is_empty(&self) -> bool {
-        debug_assert_eq!(self.input_buffer.len(), self.sender_buffer.len());
+        self.assert_buffer_lengths();
         self.input_buffer.is_empty()
     }
 
     // Consumes the buffer, returning the inputs and their result senders in matching order.
-    pub(super) fn split(self) -> (Vec<P::Input>, Vec<OutputSender<P>>) {
+    pub(super) fn split(self) -> (InferenceBatch<P>, QueuedTimeBuffer) {
         let Self {
             input_buffer,
             sender_buffer,
+            queued_time_buffer,
         } = self;
-        (input_buffer, sender_buffer)
+        let batch = InferenceBatch {
+            input_buffer,
+            sender_buffer,
+        };
+        (batch, queued_time_buffer)
     }
 }
 
@@ -138,16 +138,15 @@ mod test_buffer {
             let (tx, rx) = tokio::sync::oneshot::channel::<
                 Result<usize, crate::error::BatchinfError<DummyError>>,
             >();
-            buffer.push(FunnelMessage { input: i, tx });
+            buffer.push(FunnelMessage::new(i, tx));
             if i % 2 == 0 {
                 recv_vec.push(rx)
             }
         }
-        buffer.filter_canceled();
-
-        let WorkerBuffer {
-            mut input_buffer, ..
-        } = buffer;
+        // Requests are filtered on the inference thread, after the buffer is split.
+        let (mut batch, _queued_times) = buffer.split();
+        batch.filter_canceled();
+        let mut input_buffer = batch.input_buffer;
         let base: Vec<usize> = (0..size).filter(|v| v % 2 == 0).collect();
         input_buffer.sort();
         assert_eq!(base, input_buffer);
@@ -165,16 +164,15 @@ mod test_buffer {
             let (tx, rx) = tokio::sync::oneshot::channel::<
                 Result<usize, crate::error::BatchinfError<DummyError>>,
             >();
-            buffer.push(FunnelMessage { input: i, tx });
+            buffer.push(FunnelMessage::new(i, tx));
             if i % 2 == 1 {
                 recv_vec.push(rx)
             }
         }
-        buffer.filter_canceled();
-
-        let WorkerBuffer {
-            mut input_buffer, ..
-        } = buffer;
+        // Requests are filtered on the inference thread, after the buffer is split.
+        let (mut batch, _queued_times) = buffer.split();
+        batch.filter_canceled();
+        let mut input_buffer = batch.input_buffer;
         let base: Vec<usize> = (0..size).filter(|v| v % 2 == 1).collect();
         input_buffer.sort();
         assert_eq!(base, input_buffer);
@@ -192,16 +190,15 @@ mod test_buffer {
             let (tx, rx) = tokio::sync::oneshot::channel::<
                 Result<usize, crate::error::BatchinfError<DummyError>>,
             >();
-            buffer.push(FunnelMessage { input: i, tx });
+            buffer.push(FunnelMessage::new(i, tx));
             if i % 3 == 0 {
                 recv_vec.push(rx)
             }
         }
-        buffer.filter_canceled();
-
-        let WorkerBuffer {
-            mut input_buffer, ..
-        } = buffer;
+        // Requests are filtered on the inference thread, after the buffer is split.
+        let (mut batch, _queued_times) = buffer.split();
+        batch.filter_canceled();
+        let mut input_buffer = batch.input_buffer;
         let base: Vec<usize> = (0..size).filter(|v| v % 3 == 0).collect();
         input_buffer.sort();
         assert_eq!(base, input_buffer);
@@ -217,13 +214,12 @@ mod test_buffer {
             let (tx, _) = tokio::sync::oneshot::channel::<
                 Result<usize, crate::error::BatchinfError<DummyError>>,
             >();
-            buffer.push(FunnelMessage { input: i, tx });
+            buffer.push(FunnelMessage::new(i, tx));
         }
-        buffer.filter_canceled();
-
-        let WorkerBuffer {
-            mut input_buffer, ..
-        } = buffer;
+        // Requests are filtered on the inference thread, after the buffer is split.
+        let (mut batch, _queued_times) = buffer.split();
+        batch.filter_canceled();
+        let mut input_buffer = batch.input_buffer;
         let base: Vec<usize> = vec![];
         input_buffer.sort();
 

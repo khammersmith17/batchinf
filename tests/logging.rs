@@ -383,8 +383,8 @@ async fn test_capacity_batch_with_max_timeout_while_logging() {
     );
 }
 
-/// Panics once in `on_queue_depth`, on the batching task, and once in `on_batch_complete_ok`, on
-/// the inference thread.
+/// Panics once in `on_queue_depth`, raised by the batching task, and once in
+/// `on_batch_complete_ok`, raised by the inference thread.
 #[derive(Default)]
 struct PanickingMetrics {
     queue_depth_panicked: AtomicBool,
@@ -406,8 +406,9 @@ impl BatcherMetrics for PanickingMetrics {
 }
 
 // A panic in a metrics callback is caught and logged as a warning that names the callback and
-// carries the panic message, in the span of the worker it happened on. The request is still
-// served.
+// carries the panic message. Hooks run on the metrics thread, so the warning is in its span and
+// carries the `worker_id` of the worker that raised the event. The request is still served, and
+// shutdown completes only once the queued events, and so both warnings, have been delivered.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_metrics_callback_panic_is_logged() {
     let _serial = start().await;
@@ -433,24 +434,102 @@ async fn test_metrics_callback_panic_is_logged() {
         .expect("shutdown should complete");
 
     let events = captured();
-    for (hook, span, message) in [
-        (
-            "on_queue_depth",
-            "batchinf_accumulator",
-            "queue depth exploded",
-        ),
-        (
-            "on_batch_complete_ok",
-            "batchinf_inference",
-            "completion exploded",
-        ),
+    for (hook, message) in [
+        ("on_queue_depth", "queue depth exploded"),
+        ("on_batch_complete_ok", "completion exploded"),
     ] {
         let warning = events
             .iter()
             .find(|e| e.level == Level::WARN && e.field("hook") == Some(hook))
             .unwrap_or_else(|| panic!("no warning for a panic in `{hook}`: {events:#?}"));
         assert_eq!(warning.field("panic"), Some(message), "{warning:#?}");
-        assert_eq!(warning.span, Some(span), "{warning:#?}");
+        assert_eq!(warning.span, Some("batchinf_metrics"), "{warning:#?}");
         assert_eq!(warning.worker_id, Some(0), "{warning:#?}");
     }
+}
+
+/// Panics in its first `on_request_queue_duration` call only, and counts every call. Records each
+/// batch trigger's size, so the test can check the requests all went out in one batch.
+#[derive(Default)]
+struct PanicOnFirstQueueDuration {
+    calls: AtomicU32,
+    panicked: AtomicBool,
+    trigger_sizes: Mutex<Vec<usize>>,
+}
+
+impl BatcherMetrics for PanicOnFirstQueueDuration {
+    fn on_batch_trigger(&self, batch_size: usize, _trigger: batchinf::BatchTrigger) {
+        self.trigger_sizes.lock().unwrap().push(batch_size);
+    }
+
+    fn on_request_queue_duration(&self, _queued_time: Duration) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.panicked.swap(true, Ordering::SeqCst) {
+            panic!("queue duration exploded");
+        }
+    }
+}
+
+// The queue durations of a whole batch are reported in one go, one hook call per request. A panic
+// in one call is caught for that request alone: the rest of the batch's durations are still
+// reported, and only one warning is logged.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_queue_duration_hook_panic_loses_only_that_request() {
+    let _serial = start().await;
+
+    let batch_size = 8_u32;
+    let metrics = Arc::new(PanicOnFirstQueueDuration::default());
+    let batcher = get_batcher(
+        Arc::new(|_worker_id| Ok::<_, LogTestError>(Echo)),
+        // The 10s timeout never fires, so the batch goes out only once all 8 requests are in.
+        BatcherConfig::builder(
+            NonZeroU32::new(batch_size).unwrap(),
+            Duration::from_secs(10),
+        )
+        .metrics(metrics.clone())
+        .build(),
+    )
+    .await
+    .unwrap();
+    let waiter = batcher.shutdown_waiter();
+
+    let handles: Vec<_> = (0..u64::from(batch_size))
+        .map(|i| {
+            let b = batcher.clone();
+            tokio::spawn(async move { (i, b.predict(i).await) })
+        })
+        .collect();
+    for handle in handles {
+        let (i, result) = handle.await.unwrap();
+        assert_eq!(
+            result.unwrap(),
+            i,
+            "a panicking callback should not affect the request"
+        );
+    }
+    drop(batcher);
+    // Shutdown waits for the metrics thread to deliver every queued event.
+    tokio::time::timeout(Duration::from_secs(2), waiter.wait())
+        .await
+        .expect("shutdown should complete");
+
+    assert_eq!(
+        *metrics.trigger_sizes.lock().unwrap(),
+        vec![batch_size as usize],
+        "every request should have gone out in one batch, so its durations are reported together"
+    );
+    assert_eq!(
+        metrics.calls.load(Ordering::SeqCst),
+        batch_size,
+        "every request's duration should be reported, including the ones after the panic"
+    );
+
+    let events = captured();
+    let warnings: Vec<_> = events
+        .iter()
+        .filter(|e| e.level == Level::WARN && e.field("hook") == Some("on_request_queue_duration"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "one panic, one warning: {warnings:#?}");
+    assert_eq!(warnings[0].field("panic"), Some("queue duration exploded"));
+    assert_eq!(warnings[0].worker_id, Some(0), "{:#?}", warnings[0]);
 }

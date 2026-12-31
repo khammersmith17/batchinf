@@ -1,10 +1,6 @@
 use crate::{
-    error::BatchinfError,
-    observability::{BatcherMetrics, emitters},
-    pool::WorkerPool,
-    shutdown::ShutdownWaiter,
-    state::WorkerSnapshot,
-    types::FunnelMessage,
+    error::BatchinfError, observability::MetricsHandle, pool::WorkerPool, shutdown::ShutdownWaiter,
+    state::WorkerSnapshot, types::FunnelMessage,
 };
 use std::sync::Arc;
 use tokio::{
@@ -97,7 +93,7 @@ where
     Error: std::error::Error + Send + Sync + 'static,
 {
     pool: WorkerPool<Input, Output, Error>,
-    obs: Option<Arc<dyn BatcherMetrics>>,
+    obs: MetricsHandle,
     // Only the receiver is kept here, so a `ShutdownWaiter` cloned from it never keeps the pool
     // alive.
     shutdown_rx: watch::Receiver<()>,
@@ -124,7 +120,7 @@ where
 {
     pub(crate) fn new(
         pool: WorkerPool<Input, Output, Error>,
-        obs: Option<Arc<dyn BatcherMetrics>>,
+        obs: MetricsHandle,
         shutdown_rx: watch::Receiver<()>,
     ) -> Self {
         let inner = BatchinfInner {
@@ -158,7 +154,7 @@ where
     ///   result.
     pub async fn try_predict(&self, input: Input) -> Result<Output, BatchinfError<Error>> {
         let (tx, rx) = oneshot_channel::<Result<Output, BatchinfError<Error>>>();
-        self.inner.pool.push(FunnelMessage { input, tx })?;
+        self.inner.pool.push(FunnelMessage::new(input, tx))?;
         rx.await?
     }
 
@@ -188,7 +184,7 @@ where
     ///   result.
     pub async fn predict(&self, input: Input) -> Result<Output, BatchinfError<Error>> {
         let (tx, rx) = oneshot_channel::<Result<Output, BatchinfError<Error>>>();
-        let mut msg = FunnelMessage { input, tx };
+        let mut msg = FunnelMessage::new(input, tx);
         msg = match self.inner.pool.try_push(msg) {
             Ok(_) => return rx.await?,
             Err((msg, BatchinfError::QueueFullError)) => msg,
@@ -225,7 +221,7 @@ where
     /// [`try_predict`](Batchinf::try_predict) there instead.
     pub fn blocking_try_predict(&self, input: Input) -> Result<Output, BatchinfError<Error>> {
         let (tx, rx) = oneshot_channel::<Result<Output, BatchinfError<Error>>>();
-        self.inner.pool.push(FunnelMessage { input, tx })?;
+        self.inner.pool.push(FunnelMessage::new(input, tx))?;
         rx.blocking_recv()?
     }
 
@@ -274,6 +270,6 @@ where
     }
 
     fn emit_timeout(&self) {
-        emitters::emit_on_request_timeout(self.inner.obs.clone())
+        self.inner.obs.request_timeout()
     }
 }

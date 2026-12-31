@@ -1,12 +1,12 @@
 use std::sync::Arc;
 use tokio::sync::watch;
 
-/// Held by every inference thread for its whole lifetime. This serves as a sentinel that
-/// represents when a worker has exited.
+/// Held by every inference thread, and by the metrics thread when metrics are configured, for its
+/// whole lifetime. This serves as a sentinel that represents when a thread has exited.
 pub(crate) type ShutdownSender = Arc<watch::Sender<()>>;
 
-/// Creates the shared sender handed to each inference thread, and the receiver kept by the
-/// [`Batchinf`](`crate::Batchinf`) handle.
+/// Creates the shared sender handed to each inference thread and the metrics thread, and the
+/// receiver kept by the [`Batchinf`](`crate::Batchinf`) handle.
 pub(crate) fn shutdown_channel() -> (ShutdownSender, watch::Receiver<()>) {
     let (tx, rx) = watch::channel(());
     (Arc::new(tx), rx)
@@ -16,9 +16,11 @@ pub(crate) fn shutdown_channel() -> (ShutdownSender, watch::Receiver<()>) {
 ///
 /// Created by [`Batchinf::shutdown_waiter`](`crate::Batchinf::shutdown_waiter`). Shutdown starts
 /// when the last [`Batchinf`](`crate::Batchinf`) handle is dropped. It is complete once every
-/// worker's inference thread has finished its current batch, dropped its predictor and exited.
-/// Use this to make sure predictors, and any device memory they hold, have been released, for
-/// example before the process exits or before building a new batcher on the same device.
+/// worker's inference thread has finished its current batch, dropped its predictor and exited,
+/// and, when [`BatcherMetrics`](`crate::BatcherMetrics`) are configured, every queued metrics
+/// event has been delivered to its hook. Use this to make sure predictors, and any device memory
+/// they hold, have been released, and that no metrics are lost, for example before the process
+/// exits or before building a new batcher on the same device.
 ///
 /// A waiter does not keep the batcher alive, and can be cloned to wait from several places.
 ///
@@ -31,8 +33,10 @@ pub(crate) fn shutdown_channel() -> (ShutdownSender, watch::Receiver<()>) {
 /// # }
 /// ```
 ///
-/// There is one case where a shutdown may be delayed: when a worker is building its predictor
-/// during a shutdown. This cannot be interrupted. Backoff time for a retry _can_ be interrupted.
+/// There are two cases where a shutdown may be delayed: when a worker is building its predictor
+/// during a shutdown, and when a metrics hook is slow or blocks, since every queued event is
+/// delivered first. Neither can be interrupted; wrap [`wait`](ShutdownWaiter::wait) in
+/// [`tokio::time::timeout`] to bound it. Backoff time for a predictor retry _can_ be interrupted.
 #[derive(Debug, Clone)]
 #[must_use = "Shutdown should be awaited when used."]
 pub struct ShutdownWaiter {
@@ -44,7 +48,8 @@ impl ShutdownWaiter {
         ShutdownWaiter { rx }
     }
 
-    /// Resolves once every inference thread has exited and dropped its predictor.
+    /// Resolves once every inference thread has exited and dropped its predictor, and the metrics
+    /// thread, if any, has delivered every queued event.
     ///
     /// Never resolves while any [`Batchinf`](`crate::Batchinf`) handle is still alive.
     pub async fn wait(mut self) {
@@ -54,7 +59,7 @@ impl ShutdownWaiter {
     }
 
     /// Returns `true` if shutdown has completed: every inference thread has exited and dropped
-    /// its predictor.
+    /// its predictor, and the metrics thread, if any, has delivered every queued event.
     pub fn is_shutdown(&self) -> bool {
         self.rx.has_changed().is_err()
     }

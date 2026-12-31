@@ -1,3 +1,7 @@
+pub(crate) mod emission;
+pub(crate) use emission::{InfBatchMetrics, MetricsHandle, construct_panic_message};
+use tokio::time::Duration;
+
 /// Enum describing what triggered a batch to fire.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -17,17 +21,40 @@ pub enum BatchTrigger {
 ///
 /// # Contract
 ///
-/// Hooks are called inline: [`on_batch_trigger`](Self::on_batch_trigger) and
-/// [`on_queue_depth`](Self::on_queue_depth) on the worker's batching task (a tokio task),
-/// [`on_request_timeout`](Self::on_request_timeout) on the caller's task, and the others on the
-/// worker's inference thread. Implementations must be cheap and must not block: record into
-/// atomics or a lock-free metrics registry, or forward to a channel, and do expensive work such
-/// as network export elsewhere. A slow hook delays batches and reduces throughput.
+/// Every hook is called on one dedicated metrics thread, `batchinf-metrics`, one call at a time.
+/// Where an event happens, on a worker's batching task or inference thread or in the caller's
+/// `predict_with_timeout`, it is only queued, without waiting; the metrics thread then calls the
+/// hook. So a hook never runs on the async runtime or on an inference thread, and a slow hook
+/// never delays batching or inference.
 ///
-/// A panic in a hook is caught and logged as a warning that names the hook and carries the panic
-/// message. That event is dropped, and the worker and the caller carry on. Hooks should still not
-/// panic: the default panic hook prints every panic to stderr, and in builds with
-/// `panic = "abort"` a panic cannot be caught and aborts the process.
+/// That has some consequences:
+///
+/// - **Hooks run asynchronously.** A hook can run after the request that caused it has returned
+///   to its caller, so do not expect a metric to be up to date the moment
+///   [`predict`](`crate::Batchinf::predict`) returns. Once the
+///   [`ShutdownWaiter`](`crate::ShutdownWaiter`) resolves, every queued event has been delivered.
+/// - **Order.** Events from one worker arrive in the order they happened, apart from counted
+///   events (see below). Events from different workers, and timeouts from callers, are
+///   interleaved.
+/// - **Slow hooks lose events.** If hooks fall behind until the queue holds
+///   [`metrics_queue_size`](`crate::BatcherConfig::metrics_queue_size`) events, new events are
+///   dropped until there is room, without notice. Two kinds are never dropped:
+///   [`on_worker_panic`](Self::on_worker_panic) and
+///   [`on_request_timeout`](Self::on_request_timeout). When the queue is full they are counted
+///   instead, and delivered once the metrics thread catches up, so they can arrive after events
+///   that happened later. A blocked hook also delays shutdown, since the
+///   [`ShutdownWaiter`](`crate::ShutdownWaiter`) waits for every queued and counted event to be
+///   delivered.
+/// - **Thread safety.** The implementation is shared with the metrics thread through an `Arc`, so
+///   it must be `Send + Sync`, and the hooks take `&self`.
+///
+/// A panic in a hook is caught and logged as a warning, inside a `batchinf_metrics` span, that
+/// names the hook and carries the panic message and the `worker_id` of the worker the event came
+/// from. A counted worker panic has no `worker_id`, so the warning for it has none either; the
+/// predictor's own panic is still logged with its worker. Only that call's event is lost: the metrics thread carries on with the next, and the
+/// workers and callers are not affected. Hooks should still not panic: the default panic hook
+/// prints every panic to stderr, and in builds with `panic = "abort"` a panic cannot be caught
+/// and aborts the process.
 #[allow(unused_variables)]
 pub trait BatcherMetrics: Send + Sync + 'static {
     /// Fires when a batch is handed to the inference thread. Takes in the trigger type,
@@ -80,10 +107,27 @@ pub trait BatcherMetrics: Send + Sync + 'static {
     /// maximum shows whether any single worker is backed up, the sum shows total backlog.
     fn on_queue_depth(&self, worker_id: u8, queue_depth: usize) {}
 
-    /// Fires on the worker's inference thread when
-    /// [`Predictor::predict_batch`](`crate::predictor::Predictor::predict_batch`) panics, before
-    /// the predictor is rebuilt from the factory.
+    /// Fires when
+    /// [`Predictor::predict_batch`](`crate::predictor::Predictor::predict_batch`) panics. The
+    /// event is queued before the predictor is rebuilt from the factory, but like every hook, it
+    /// runs on the metrics thread, so the rebuild may already be under way or finished.
     fn on_worker_panic(&self) {}
+
+    /// Fires when a request is scheduled for inference after the batch it falls in is triggered. Provides the
+    /// duration that the request sat in the queue. This includes requests that were cancelled from
+    /// a timeout when calling [`Batchinf::predict_with_timeout`](`crate::batcher::Batchinf::predict_with_timeout`).
+    ///
+    /// In the case of a cancelled request from a timeout, the metric emitted is the duration the
+    /// request would have waited if not cancelled.
+    ///
+    /// The duration measured is between the request being submitted and when it
+    /// is scheduled for inference, thus it includes the time waiting for a slot in the queue plus
+    /// the time sitting in the queue.
+    ///
+    /// A batch's durations are delivered together, as one event, with one call per request. A
+    /// panic in one call loses only that request's duration; the rest of the batch is still
+    /// reported.
+    fn on_request_queue_duration(&self, queued_time: Duration) {}
 }
 
 // Implementations are not required to be `Debug`, since metrics backends often hold handles that
@@ -93,102 +137,4 @@ impl std::fmt::Debug for dyn BatcherMetrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("dyn BatcherMetrics")
     }
-}
-
-/// Extracts the message from a caught panic's payload, for logging.
-pub(crate) fn construct_panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("<unable to coerce panic message to string>")
-}
-
-pub(crate) mod emitters {
-    use super::{BatchTrigger, BatcherMetrics, InfBatchMetrics, construct_panic_message};
-    use std::sync::Arc;
-
-    // Callback names to log when a callback panics.
-    const ON_BATCH_TRIGGER: &str = "on_batch_trigger";
-    const ON_BATCH_COMPLETE_OK: &str = "on_batch_complete_ok";
-    const ON_BATCH_COMPLETE_ERR: &str = "on_batch_complete_err";
-    const ON_REQUEST_TIMEOUT: &str = "on_request_timeout";
-    const ON_QUEUE_DEPTH: &str = "on_queue_depth";
-    const ON_WORKER_PANIC: &str = "on_worker_panic";
-
-    /// User defined code that could panic.
-    /// Take in a closure that wraps the observability callback and captures a possible panic.
-    /// A caught panic is logged with the callback's name and the panic message.
-    fn catch_emission_panic<F: FnOnce()>(hook: &'static str, f: F) {
-        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-            tracing::warn!(
-                hook,
-                panic = construct_panic_message(&*payload),
-                "BatcherMetrics callback panicked; the panic was caught"
-            );
-        }
-    }
-
-    pub(crate) fn emit_on_request_timeout(obs: Option<Arc<dyn BatcherMetrics>>) {
-        if let Some(obs) = obs {
-            catch_emission_panic(ON_REQUEST_TIMEOUT, || obs.on_request_timeout());
-        }
-    }
-
-    pub(crate) fn emit_batch_start(
-        obs: Option<Arc<dyn BatcherMetrics>>,
-        trigger_type: BatchTrigger,
-        size: usize,
-    ) {
-        if let Some(obs) = obs {
-            catch_emission_panic(ON_BATCH_TRIGGER, || {
-                obs.on_batch_trigger(size, trigger_type)
-            });
-        }
-    }
-
-    pub(crate) fn emit_inference_ok(
-        obs: Option<Arc<dyn BatcherMetrics>>,
-        metrics: InfBatchMetrics,
-    ) {
-        if let Some(obs) = obs {
-            let InfBatchMetrics { size, latency } = metrics;
-            catch_emission_panic(ON_BATCH_COMPLETE_OK, || {
-                obs.on_batch_complete_ok(size, latency)
-            });
-        }
-    }
-
-    pub(crate) fn emit_inference_err(
-        obs: Option<Arc<dyn BatcherMetrics>>,
-        metrics: InfBatchMetrics,
-    ) {
-        if let Some(obs) = obs {
-            let InfBatchMetrics { size, latency } = metrics;
-            catch_emission_panic(ON_BATCH_COMPLETE_ERR, || {
-                obs.on_batch_complete_err(size, latency)
-            });
-        }
-    }
-
-    pub(crate) fn emit_worker_panic(obs: Option<Arc<dyn BatcherMetrics>>) {
-        if let Some(obs) = obs {
-            catch_emission_panic(ON_WORKER_PANIC, || obs.on_worker_panic());
-        }
-    }
-
-    pub(crate) fn emit_queue_depth(
-        obs: Option<Arc<dyn BatcherMetrics>>,
-        worker_id: u8,
-        depth: usize,
-    ) {
-        if let Some(obs) = obs {
-            catch_emission_panic(ON_QUEUE_DEPTH, || obs.on_queue_depth(worker_id, depth));
-        }
-    }
-}
-
-pub(crate) struct InfBatchMetrics {
-    pub(crate) size: usize,
-    pub(crate) latency: tokio::time::Duration,
 }

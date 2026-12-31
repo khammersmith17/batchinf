@@ -1,10 +1,13 @@
 use crate::{
-    observability::{BatchTrigger, BatcherMetrics, emitters},
+    observability::{BatchTrigger, MetricsHandle},
     predictor::{Predictor, PredictorFactory},
     shutdown::ShutdownSender,
     state::{PredictorStatus, WorkerState, WorkerStatus},
     time::BatchTimes,
-    types::{InputReceiver, JobSender, PreferredBatchSize, PreferredBatchSizes, StartAckSender},
+    types::{
+        InferenceBatch, InputReceiver, JobSender, PreferredBatchSize, PreferredBatchSizes,
+        QueuedTimeBuffer, StartAckSender,
+    },
 };
 use std::sync::Arc;
 use tokio::{
@@ -37,7 +40,7 @@ const JOB_QUEUE_DEPTH: usize = 1;
 /// State the accumulator task holds for its whole lifetime.
 pub(crate) struct InferenceWorker {
     state: WorkerState,
-    obs: Option<Arc<dyn BatcherMetrics>>,
+    obs: MetricsHandle,
     worker_id: u8,
     signal: Arc<Notify>,
 }
@@ -46,7 +49,7 @@ pub(crate) struct InferenceWorker {
 impl InferenceWorker {
     pub(crate) fn new(
         state: WorkerState,
-        obs: Option<Arc<dyn BatcherMetrics>>,
+        obs: MetricsHandle,
         worker_id: u8,
         signal: Arc<Notify>,
     ) -> InferenceWorker {
@@ -62,7 +65,7 @@ impl InferenceWorker {
         self.state.clone()
     }
 
-    fn clone_obs(&self) -> Option<Arc<dyn BatcherMetrics>> {
+    fn clone_obs(&self) -> MetricsHandle {
         self.obs.clone()
     }
 
@@ -118,18 +121,24 @@ impl InferenceWorker {
 
     fn emit_batch_start(&self, trigger_type: BatchTrigger, batch_size: usize) {
         self.state.set_worker_state(WorkerStatus::Running);
-        emitters::emit_batch_start(self.obs.clone(), trigger_type, batch_size);
+        self.obs
+            .batch_trigger(self.worker_id, trigger_type, batch_size);
     }
 
     // Report the number of requests waiting in this worker's queue, not yet pulled into a batch.
     fn emit_queue_depth<T>(&self, input_receiver: &Receiver<T>) {
-        emitters::emit_queue_depth(self.obs.clone(), self.worker_id, input_receiver.len());
+        self.obs.queue_depth(self.worker_id, input_receiver.len());
+    }
+
+    fn emit_request_queued_duration(&self, queued_ts: QueuedTimeBuffer, dispatch_ts: Instant) {
+        self.obs
+            .queue_durations(self.worker_id, queued_ts, dispatch_ts);
     }
 
     // Report an empty queue for a worker that is about to stop, so the gauge does not keep the
     // last backlog it reported.
     fn emit_empty_queue(&self) {
-        emitters::emit_queue_depth(self.obs.clone(), self.worker_id, 0_usize);
+        self.obs.queue_depth(self.worker_id, 0_usize);
     }
 
     fn notify_one(&self) {
@@ -172,7 +181,7 @@ fn make_runner<P: Predictor + 'static, E: std::fmt::Debug + Send + 'static>(
         ready_tx,
         shutdown_tx,
     } = handoff;
-    let (job_tx, job_rx) = channel::<WorkerBuffer<P>>(JOB_QUEUE_DEPTH);
+    let (job_tx, job_rx) = channel::<InferenceBatch<P>>(JOB_QUEUE_DEPTH);
     let PredictorStartConfig {
         retries,
         backoff,
@@ -246,6 +255,7 @@ async fn worker_loop<P: Predictor + 'static, E: std::fmt::Debug + Send + 'static
                 // Backlog behind the batch that is about to be handed off.
                 worker.emit_queue_depth(&input_receiver);
                 // Waits here while the inference thread is busy and a batch is already queued.
+
                 let handoff_result =
                     run_inference(buffer, &job_tx, &worker, &mut input_receiver).await;
                 match handoff_result {
@@ -498,9 +508,10 @@ fn handle_crashed_inf<P: Predictor>(receiver: &mut InputReceiver<P>, buffer: &mu
     while let Ok(msg) = receiver.try_recv() {
         buffer.push(msg);
     }
-    let batch = buffer.swap_replace();
-    let (_, senders) = batch.split();
-    dispatch::send_errors_on_crash::<P>(senders);
+    let dead_buffer = buffer.swap_replace();
+    let (batch, _) = dead_buffer.split();
+    let InferenceBatch { sender_buffer, .. } = batch;
+    dispatch::send_errors_on_crash::<P>(sender_buffer);
 }
 
 /// Hands a ready batch to the inference thread, or fails it if the predictor is not `Alive` by the
@@ -535,11 +546,18 @@ async fn run_inference<P: Predictor>(
         return BatchHandoffResult::Flushed;
     };
 
+    // Capture the timestamp of the batch queue before the send.
+    let dispatch_ts = Instant::now();
+
     // Claim the predictor before sending the batch.
     // Prevents a fast batch setting the predictor back to idle.
     worker.set_predictor_busy();
+    let (batch, queued_times) = buffer.split();
     // Only send when alive.
-    permit.send(buffer);
+    permit.send(batch);
+
+    // Emit the duration each inference request was queued.
+    worker.emit_request_queued_duration(queued_times, dispatch_ts);
     BatchHandoffResult::Sent
 }
 

@@ -1,22 +1,18 @@
-use super::{buffer::WorkerBuffer, dispatch, panic_guard::PanicGuard, signal::PredictorSignals};
+use super::{dispatch, panic_guard::PanicGuard, signal::PredictorSignals};
 use crate::{
     error::StartupError,
-    observability::{BatcherMetrics, InfBatchMetrics, construct_panic_message, emitters},
+    observability::{InfBatchMetrics, MetricsHandle, construct_panic_message},
     predictor::{Predictor, PredictorFactory},
     shutdown::ShutdownSender,
     state::{PredictorStatus, WorkerState},
-    types::StartAckSender,
+    types::{InferenceBatch, JobReceiver, StartAckSender},
 };
 use std::{
     sync::Arc,
     thread::Builder,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc::Receiver;
 use tracing::{debug, error, info, info_span, trace, warn};
-
-// Type alias for the receiver where work is passed from the accumulator.
-pub(super) type JobReceiver<P> = Receiver<WorkerBuffer<P>>;
 
 // Fat struct that contains all that is needed to start/run the inference thread.
 pub(super) struct InferenceRunnerArgs<P: Predictor, E> {
@@ -27,7 +23,7 @@ pub(super) struct InferenceRunnerArgs<P: Predictor, E> {
     pub(super) retries: u8,
     pub(super) backoff: Duration,
     pub(super) max_wait: Duration,
-    pub(super) obs: Option<Arc<dyn BatcherMetrics>>,
+    pub(super) obs: MetricsHandle,
     pub(super) ready_tx: StartAckSender<E>,
     pub(super) signals: PredictorSignals,
 }
@@ -168,8 +164,8 @@ pub(super) fn spawn_inference_runner<
 /// predict_batch panic, when the predictor cannot serve it.
 fn flush_batch<P: Predictor>(recv: &mut JobReceiver<P>) {
     if let Ok(batch) = recv.try_recv() {
-        let (_, senders) = batch.split();
-        dispatch::send_errors_on_crash::<P>(senders);
+        let InferenceBatch { sender_buffer, .. } = batch;
+        dispatch::send_errors_on_crash::<P>(sender_buffer);
     }
 }
 
@@ -259,10 +255,13 @@ fn inference_runner<P: Predictor, E: std::fmt::Debug>(args: InferenceRunnerArgs<
         }
         trace!("Running inference on predictor");
 
-        let (inf_input, senders) = buffer.split();
+        let InferenceBatch {
+            input_buffer,
+            sender_buffer,
+        } = buffer;
         // Capture panic signal to handle crash and restart.
         let panic_signal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            predict(&mut predictor, inf_input)
+            predict(&mut predictor, input_buffer)
         }));
 
         // Inspect the result and handle panic in the case the user defined prediction method panicked.
@@ -280,11 +279,11 @@ fn inference_runner<P: Predictor, E: std::fmt::Debug>(args: InferenceRunnerArgs<
                 signals.panic_signal.notify_one();
 
                 // Emit a worker panic.
-                emitters::emit_worker_panic(obs.clone());
+                obs.worker_panic(worker_id);
 
                 // Dispatch the internal error. Requests should not wait on a worker to restart.
                 // They will not be retried here.
-                dispatch::send_errors_on_crash::<P>(senders);
+                dispatch::send_errors_on_crash::<P>(sender_buffer);
 
                 // Fail the batch waiting in the job slot as well, rather than make it wait out the
                 // rebuild. Freeing the slot wakes an accumulator blocked in `reserve`, which then
@@ -344,7 +343,7 @@ fn inference_runner<P: Predictor, E: std::fmt::Debug>(args: InferenceRunnerArgs<
         };
 
         trace!("Inference successful, returning results to waiters");
-        dispatch::send_output::<P>(inf_result, senders, metrics, obs.clone());
+        dispatch::send_output::<P>(inf_result, sender_buffer, metrics, &obs, worker_id);
 
         // Notify the accumulator thread that the predictor is now idle waiting for work.
         // Only notify when the predictor was previously set to Alive.

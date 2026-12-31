@@ -1,6 +1,6 @@
 use crate::{
     error::BatchinfError,
-    observability::{BatcherMetrics, InfBatchMetrics, emitters},
+    observability::{InfBatchMetrics, MetricsHandle},
     predictor::Predictor,
     types::{InferenceResult, OutputSender},
 };
@@ -12,7 +12,8 @@ pub(super) fn send_output<P: Predictor>(
     output: InferenceResult<P>,
     senders: Vec<OutputSender<P>>,
     metrics: InfBatchMetrics,
-    obs: Option<Arc<dyn BatcherMetrics>>,
+    obs: &MetricsHandle,
+    worker_id: u8,
 ) {
     // When user defined predict errors, dispatch to error handler.
     let batch = match output {
@@ -23,7 +24,8 @@ pub(super) fn send_output<P: Predictor>(
                 BatchinfError::InvalidPredictorOutput,
                 senders,
                 metrics,
-                obs.clone(),
+                obs,
+                worker_id,
             );
             return;
         }
@@ -35,13 +37,14 @@ pub(super) fn send_output<P: Predictor>(
                 BatchinfError::InferenceError(err),
                 senders,
                 metrics,
-                obs.clone(),
+                obs,
+                worker_id,
             );
             return;
         }
     };
 
-    emitters::emit_inference_ok(obs, metrics);
+    obs.batch_complete_ok(worker_id, metrics);
 
     for (res, send) in batch.into_iter().zip(senders) {
         // Ignoring error here as receiver might have been closed due to timeout,
@@ -55,9 +58,10 @@ pub(super) fn send_errors<P: Predictor>(
     error: BatchinfError<P::Error>,
     senders: Vec<OutputSender<P>>,
     metrics: InfBatchMetrics,
-    obs: Option<Arc<dyn BatcherMetrics>>,
+    obs: &MetricsHandle,
+    worker_id: u8,
 ) {
-    emitters::emit_inference_err(obs, metrics);
+    obs.batch_complete_err(worker_id, metrics);
     for sender in senders.into_iter() {
         let e = Err(error.clone());
         // Ignoring error here as receiver might have been closed due to timeout,
