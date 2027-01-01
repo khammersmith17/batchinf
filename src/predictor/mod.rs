@@ -81,4 +81,31 @@ pub trait Predictor {
     ///
     /// Note that the input buffer will be at most `batch_size` in size.
     fn predict_batch(&mut self, inp: Vec<Self::Input>) -> Result<Vec<Self::Output>, Self::Error>;
+
+    /// Returns the weight of a single [`Self::Input`]: a heuristic for how expensive it is to run.
+    /// A batch's weight is the sum over its requests, and is capped by
+    /// [`max_batch_weight`](`crate::BatcherConfig::max_batch_weight`).
+    ///
+    /// Inputs are not all equally expensive, so the number of requests alone may not be enough to
+    /// estimate the cost of a batch. For example, a very large input tensor may need a batch of
+    /// its own, or only a few other requests alongside it, to avoid running out of memory on the
+    /// device. The weight there would be the tensor's size in bytes.
+    ///
+    /// The default implementation returns `0` for every input, so `max_batch_weight` never
+    /// triggers a batch unless this method is implemented.
+    ///
+    /// It is called once per request on the caller's side, in
+    /// [`Batchinf::predict`](`crate::Batchinf::predict`) and the other predict methods, before
+    /// the request is queued. Keep it cheap. A panic in it unwinds through that caller's call
+    /// only; it does not affect the workers.
+    // `Self: Sized` keeps `Predictor` usable as a trait object (`dyn Predictor<…>`): a method
+    // without `self` cannot be called through one, so without it this method would make the
+    // whole trait unusable as `dyn`.
+    #[allow(unused_variables)]
+    fn input_weight(inp: &Self::Input) -> u64
+    where
+        Self: Sized,
+    {
+        0_u64
+    }
 }

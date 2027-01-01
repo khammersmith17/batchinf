@@ -10,6 +10,8 @@ pub(crate) struct WorkerBuffer<P: Predictor> {
     sender_buffer: SenderBuffer<P>,
     input_buffer: InputBuffer<P>,
     queued_time_buffer: QueuedTimeBuffer,
+    // Prefix sum of the cumulitive batch weight.
+    cum_weight: Vec<u64>,
 }
 
 impl<P: Predictor> WorkerBuffer<P> {
@@ -18,6 +20,7 @@ impl<P: Predictor> WorkerBuffer<P> {
             sender_buffer: Vec::with_capacity(cap),
             input_buffer: Vec::with_capacity(cap),
             queued_time_buffer: Vec::with_capacity(cap),
+            cum_weight: Vec::with_capacity(cap),
         }
     }
 
@@ -32,11 +35,32 @@ impl<P: Predictor> WorkerBuffer<P> {
             input,
             tx,
             queue_ts,
+            weight,
         } = msg;
         self.sender_buffer.push(tx);
         self.input_buffer.push(input);
         self.queued_time_buffer.push(queue_ts);
+        // Large assigned weights _could_ overflow.
+        self.cum_weight
+            .push(self.current_weight().saturating_add(weight));
         self.assert_buffer_lengths();
+    }
+
+    #[inline]
+    pub(super) fn current_weight(&self) -> u64 {
+        *self.cum_weight.last().unwrap_or(&0_u64)
+    }
+
+    /// When a buffer reaches the max batch weight, it is overflowed by a single request that
+    /// violates the constraint, so all requests except the most recently queued request are taken.
+    #[inline]
+    pub(super) fn take_on_weight_spill(&mut self) -> WorkerBuffer<P> {
+        let curr_size = self.len();
+        if curr_size == 1_usize {
+            self.swap_replace()
+        } else {
+            self.take_front(curr_size - 1)
+        }
     }
 
     /// Take a subset of a batch when a preferred batch size is satisfied, returning the first
@@ -50,6 +74,10 @@ impl<P: Predictor> WorkerBuffer<P> {
             .extend(self.input_buffer.drain(batch_size..));
         new.queued_time_buffer
             .extend(self.queued_time_buffer.drain(batch_size..));
+        // Remove the triggered batches cum weight from the leftover samples.
+        let live_weight = self.cum_weight[batch_size - 1];
+        new.cum_weight
+            .extend(self.cum_weight.drain(batch_size..).map(|w| w - live_weight));
 
         // Replace the current buffer with the new buffer.
         std::mem::replace(self, new)
@@ -59,6 +87,7 @@ impl<P: Predictor> WorkerBuffer<P> {
         debug_assert!(
             self.input_buffer.len() == self.sender_buffer.len()
                 && self.sender_buffer.len() == self.queued_time_buffer.len()
+                && self.queued_time_buffer.len() == self.cum_weight.len()
         );
     }
 
@@ -87,6 +116,7 @@ impl<P: Predictor> WorkerBuffer<P> {
             input_buffer,
             sender_buffer,
             queued_time_buffer,
+            ..
         } = self;
         let batch = InferenceBatch {
             input_buffer,
@@ -138,7 +168,7 @@ mod test_buffer {
             let (tx, rx) = tokio::sync::oneshot::channel::<
                 Result<usize, crate::error::BatchinfError<DummyError>>,
             >();
-            buffer.push(FunnelMessage::new(i, tx));
+            buffer.push(FunnelMessage::new(i, tx, 1));
             if i % 2 == 0 {
                 recv_vec.push(rx)
             }
@@ -164,7 +194,7 @@ mod test_buffer {
             let (tx, rx) = tokio::sync::oneshot::channel::<
                 Result<usize, crate::error::BatchinfError<DummyError>>,
             >();
-            buffer.push(FunnelMessage::new(i, tx));
+            buffer.push(FunnelMessage::new(i, tx, 1));
             if i % 2 == 1 {
                 recv_vec.push(rx)
             }
@@ -190,7 +220,7 @@ mod test_buffer {
             let (tx, rx) = tokio::sync::oneshot::channel::<
                 Result<usize, crate::error::BatchinfError<DummyError>>,
             >();
-            buffer.push(FunnelMessage::new(i, tx));
+            buffer.push(FunnelMessage::new(i, tx, 1));
             if i % 3 == 0 {
                 recv_vec.push(rx)
             }
@@ -214,7 +244,7 @@ mod test_buffer {
             let (tx, _) = tokio::sync::oneshot::channel::<
                 Result<usize, crate::error::BatchinfError<DummyError>>,
             >();
-            buffer.push(FunnelMessage::new(i, tx));
+            buffer.push(FunnelMessage::new(i, tx, 1));
         }
         // Requests are filtered on the inference thread, after the buffer is split.
         let (mut batch, _queued_times) = buffer.split();
@@ -224,5 +254,40 @@ mod test_buffer {
         input_buffer.sort();
 
         assert_eq!(base, input_buffer);
+    }
+
+    // Splitting at a preferred size keeps the front's prefix sums, and resets the leftovers' sums
+    // relative to the last item sent, so the leftovers' batch starts from their own weight.
+    #[test]
+    fn test_take_front_splits_the_weight_prefix_sum() {
+        let weights = [3_u64, 5, 2, 4];
+        let mut buffer: WorkerBuffer<Dummy> = WorkerBuffer::new(weights.len());
+        let mut receivers = Vec::new();
+        for (i, &weight) in weights.iter().enumerate() {
+            let (tx, rx) = tokio::sync::oneshot::channel::<
+                Result<usize, crate::error::BatchinfError<DummyError>>,
+            >();
+            buffer.push(FunnelMessage::new(i, tx, weight));
+            receivers.push(rx);
+        }
+        assert_eq!(buffer.cum_weight, vec![3, 8, 10, 14]);
+        assert_eq!(buffer.current_weight(), 14);
+
+        let front = buffer.take_front(2);
+
+        assert_eq!(
+            front.cum_weight,
+            vec![3, 8],
+            "the front keeps its prefix sums"
+        );
+        assert_eq!(front.current_weight(), 8);
+        assert_eq!(front.input_buffer, vec![0, 1]);
+        assert_eq!(
+            buffer.cum_weight,
+            vec![2, 6],
+            "the leftovers' sums should start from their own weights"
+        );
+        assert_eq!(buffer.current_weight(), 6);
+        assert_eq!(buffer.input_buffer, vec![2, 3]);
     }
 }

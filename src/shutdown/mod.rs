@@ -25,7 +25,7 @@ pub(crate) fn shutdown_channel() -> (ShutdownSender, watch::Receiver<()>) {
 /// A waiter does not keep the batcher alive, and can be cloned to wait from several places.
 ///
 /// ```no_run
-/// # async fn run(batcher: batchinf::Batchinf<u32, u32, std::io::Error>) {
+/// # async fn run<P: batchinf::Predictor>(batcher: batchinf::Batchinf<P>) {
 /// let waiter = batcher.shutdown_waiter();
 /// drop(batcher); // and every clone of it
 /// waiter.wait().await;

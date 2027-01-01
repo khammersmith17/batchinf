@@ -1,4 +1,5 @@
 use crate::{
+    config::InnerConfig,
     observability::{BatchTrigger, MetricsHandle},
     predictor::{Predictor, PredictorFactory},
     shutdown::ShutdownSender,
@@ -40,6 +41,7 @@ const JOB_QUEUE_DEPTH: usize = 1;
 /// State the accumulator task holds for its whole lifetime.
 pub(crate) struct InferenceWorker {
     state: WorkerState,
+    config: InnerConfig,
     obs: MetricsHandle,
     worker_id: u8,
     signal: Arc<Notify>,
@@ -49,12 +51,14 @@ pub(crate) struct InferenceWorker {
 impl InferenceWorker {
     pub(crate) fn new(
         state: WorkerState,
+        config: InnerConfig,
         obs: MetricsHandle,
         worker_id: u8,
         signal: Arc<Notify>,
     ) -> InferenceWorker {
         InferenceWorker {
             state,
+            config,
             obs,
             worker_id,
             signal,
@@ -71,12 +75,12 @@ impl InferenceWorker {
 
     #[inline]
     fn batch_timeout(&self) -> Duration {
-        self.state.timeout()
+        self.config.timeout
     }
 
     #[inline]
     fn batch_size(&self) -> u32 {
-        self.state.batch_size()
+        self.config.batch_size
     }
 
     #[inline]
@@ -116,7 +120,7 @@ impl InferenceWorker {
 
     #[inline]
     fn preferred_batch_sizes(&self) -> &PreferredBatchSizes {
-        self.state.preferred_batch_sizes()
+        &self.config.preferred_batch_sizes
     }
 
     fn emit_batch_start(&self, trigger_type: BatchTrigger, batch_size: usize) {
@@ -143,6 +147,39 @@ impl InferenceWorker {
 
     fn notify_one(&self) {
         self.signal.notify_one()
+    }
+
+    /// Evaluate the queued requests for candidency to be a dispatched batch.
+    fn evaluate_batch_candidate<P: Predictor>(
+        &self,
+        buffer: &WorkerBuffer<P>,
+        batch_start: &Instant,
+    ) -> Option<BatchOutcome> {
+        // Weight check first. This is the hardest constraint when set given the consequences of a
+        // batch that is too "expensive".
+        if buffer.current_weight() > self.config.max_batch_weight {
+            Some(BatchOutcome::BatchWeight)
+        }
+        // Check the batch size condition to trigger inference. A preferred size is likely met, but
+        // the buffer it at capacity.
+        else if buffer.len() == (self.batch_size() as usize) {
+            debug!(
+                "batch triggered by size in {} milliseconds",
+                batch_start.elapsed().as_millis()
+            );
+            Some(BatchOutcome::EntireBatch(EntireBatchOutcome::Capacity))
+        }
+        // Check for a preferred batch size.
+        else if let Some(p_size) = self.trigger_preferred_batch(buffer.len()) {
+            debug!(
+                "batch triggered by preferred size {} in {} milliseconds",
+                p_size.size,
+                batch_start.elapsed().as_millis()
+            );
+            Some(BatchOutcome::PreferredSize(p_size))
+        } else {
+            None
+        }
     }
 }
 /// Settings for building a worker's predictor. Only needed to spawn the inference thread, so
@@ -378,18 +415,9 @@ async fn fill_batch<P: Predictor>(
                     batch_times.record_push(buffer.len(), worker.preferred_batch_sizes());
                     worker.increment_len();
 
-                    // Check the batch size condition to trigger inference.
-                    if buffer.len() == (worker.batch_size() as usize) {
-                        debug!("batch triggered by size in {} milliseconds",
-                        batch_start.elapsed().as_millis());
-                        return BatchOutcome::EntireBatch(EntireBatchOutcome::Capacity);
+                    if let Some(outcome) = worker.evaluate_batch_candidate(buffer, &batch_start) {
+                        return outcome
                     }
-
-                    // Check for a preferred batch size.
-                    if let Some(p_size) = worker.trigger_preferred_batch(buffer.len()) {
-                        return BatchOutcome::PreferredSize(p_size)
-                    }
-
                 } else {
                     worker.set_worker_state(WorkerStatus::Exit);
                     return BatchOutcome::EarlyExit(BatchEarlyReturnType::Shutdown);
@@ -467,6 +495,13 @@ async fn accumulate_next_batch<P: Predictor + 'static>(
         BatchOutcome::PreferredSize(outcome) => {
             batch_times.split(outcome.size_idx);
             (buffer.take_front(outcome.size), outcome.into())
+        }
+        BatchOutcome::BatchWeight => {
+            let live = buffer.take_on_weight_spill();
+            // On a spill from weight, the buffer will have 1 item. The timestamp here may drift on
+            // the order of microseconds, which is ok.
+            batch_times.start();
+            (live, BatchTrigger::MaxWeight)
         }
         BatchOutcome::EarlyExit(early_return_reason) => {
             return handle_batch_early_exit(worker, receiver, buffer, early_return_reason);

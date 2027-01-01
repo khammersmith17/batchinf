@@ -94,7 +94,7 @@ struct EmbedResponse {
     embedding: Vec<f32>,
 }
 
-type Batcher = batchinf::Batchinf<Vec<f32>, Vec<f32>, EmbedError>;
+type Batcher = batchinf::Batchinf<ClipPredictor>;
 
 async fn embed(State(batcher): State<Batcher>, body: Bytes) -> impl IntoResponse {
     let img = match image::load_from_memory(&body) {

@@ -12,6 +12,9 @@ pub enum BatchTrigger {
     Timeout,
     /// When a Predictor is idle and a preferred batch size is satisfied.
     PreferredSize,
+    /// When the sum of inference requests weights, as defined by
+    /// [Predictor::input_weight](crate::predictor::Predictor::input_weight), exceeds the configured max.
+    MaxWeight,
 }
 
 /// Hooks for reporting batcher metrics to any backend. Implement this trait and pass it to

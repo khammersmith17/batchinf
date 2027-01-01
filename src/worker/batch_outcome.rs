@@ -29,6 +29,7 @@ pub(super) enum BatchOutcome {
     EntireBatch(EntireBatchOutcome),
     /// Conditions for a preferred batch size were met.
     PreferredSize(PreferredBatchSize),
+    BatchWeight,
     /// Returned early and the batch was not filled.
     EarlyExit(BatchEarlyReturnType),
 }

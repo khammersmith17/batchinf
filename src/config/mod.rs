@@ -1,6 +1,6 @@
 use crate::{error::BatchConfigError, observability::BatcherMetrics, types::PreferredBatchSizes};
 use std::{
-    num::{NonZeroU8, NonZeroU32, NonZeroUsize},
+    num::{NonZeroU8, NonZeroU32, NonZeroU64, NonZeroUsize},
     sync::Arc,
     time::Duration,
 };
@@ -95,6 +95,28 @@ pub struct BatcherConfig {
     /// Inference will be scheduled when the queue can satisfy a preferred batch size and the
     /// predictor is idle. The largest possible preferred batch size will be scheduled.
     pub preferred_batch_sizes: Vec<NonZeroU32>,
+    /// Upper bound on a batch's total weight: the sum of
+    /// [`Predictor::input_weight`](`crate::Predictor::input_weight`) over its requests. The
+    /// default, `u64::MAX`, means in practice no weight limit.
+    /// [`batch_size`](BatcherConfig::batch_size) limits how many requests are in a batch; this
+    /// limits how heavy they are together, for inputs whose cost varies, such as tensors of
+    /// different sizes.
+    ///
+    /// The limit is checked as each request is added to a batch, before `batch_size` and the
+    /// preferred sizes:
+    ///
+    /// - **Over the limit:** when a request takes the total over the limit, the batch goes out
+    ///   without it, reported as [`BatchTrigger::MaxWeight`](`crate::BatchTrigger::MaxWeight`).
+    ///   The request held back starts the next batch, whose timeout counts from its arrival.
+    /// - **Exactly at the limit:** the batch is not sent yet. It goes out when a further request
+    ///   would take it over the limit, when it reaches `batch_size`, or at its timeout.
+    /// - **A single request heavier than the limit** is not rejected. It goes out in a batch by
+    ///   itself, when the next request arrives or at its timeout, so the predictor must still be
+    ///   able to handle it.
+    ///
+    /// Only takes effect if the predictor implements `input_weight`. Its default returns `0` for
+    /// every input, so without it a batch never reaches this limit.
+    pub max_batch_weight: NonZeroU64,
     /// The number of workers defined in the pool. Useful when the device has multiple GPUs.
     pub pool_size: NonZeroU8,
     /// Capacity of each worker's request queue: the number of requests that can wait for a
@@ -147,6 +169,9 @@ impl BatcherConfig {
     pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
     /// Default for [`metrics_queue_size`](BatcherConfig::metrics_queue_size).
     pub const DEFAULT_METRICS_QUEUE_SIZE: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+    /// Default for [`max_batch_weight`](BatcherConfig::max_batch_weight): `u64::MAX`, so in
+    /// practice no weight limit.
+    pub const DEFAULT_MAX_BATCH_WEIGHT: NonZeroU64 = NonZeroU64::MAX;
 
     /// Starts building a config from the two settings that have no sensible default: how many
     /// requests go into a batch, and how long a partial batch waits before it fires.
@@ -158,6 +183,7 @@ impl BatcherConfig {
     /// | [`pool_size`](BatcherConfigBuilder::pool_size) | 1 worker |
     /// | [`queue_size`](BatcherConfigBuilder::queue_size) | the same as `batch_size`, one batch of backlog per worker |
     /// | [`preferred_batch_sizes`](BatcherConfigBuilder::preferred_batch_sizes) | none |
+    /// | [`max_batch_weight`](BatcherConfigBuilder::max_batch_weight) | `u64::MAX`, no weight limit in practice |
     /// | [`worker_start_retries`](BatcherConfigBuilder::worker_start_retries) | 3 |
     /// | [`worker_start_backoff_start`](BatcherConfigBuilder::worker_start_backoff_start) | 100 ms |
     /// | [`max_worker_retry_wait`](BatcherConfigBuilder::max_worker_retry_wait) | 5 s |
@@ -169,6 +195,7 @@ impl BatcherConfig {
             batch_size,
             batch_timeout,
             preferred_batch_sizes: None,
+            max_batch_weight: Self::DEFAULT_MAX_BATCH_WEIGHT,
             pool_size: Self::DEFAULT_POOL_SIZE,
             queue_size: None,
             worker_start_retries: Self::DEFAULT_WORKER_START_RETRIES,
@@ -213,6 +240,7 @@ pub struct BatcherConfigBuilder {
     batch_size: NonZeroU32,
     batch_timeout: Duration,
     preferred_batch_sizes: Option<Vec<NonZeroU32>>,
+    max_batch_weight: NonZeroU64,
     pool_size: NonZeroU8,
     // `None` means "the same as `batch_size`", resolved in `build`.
     queue_size: Option<NonZeroU32>,
@@ -245,6 +273,16 @@ impl BatcherConfigBuilder {
     /// [`StartupError::InvalidConfig`](`crate::StartupError::InvalidConfig`) if they break a rule.
     pub fn preferred_batch_sizes(&mut self, preferred_batch_sizes: Vec<NonZeroU32>) -> &mut Self {
         self.preferred_batch_sizes = Some(preferred_batch_sizes);
+        self
+    }
+
+    /// Sets the upper bound on a batch's total weight. See [`BatcherConfig::max_batch_weight`].
+    ///
+    /// If this is not called, the limit is `u64::MAX`, so in practice there is none. It only takes
+    /// effect if the predictor implements
+    /// [`Predictor::input_weight`](`crate::Predictor::input_weight`).
+    pub fn max_batch_weight(&mut self, max_batch_weight: NonZeroU64) -> &mut Self {
+        self.max_batch_weight = max_batch_weight;
         self
     }
 
@@ -301,6 +339,7 @@ impl BatcherConfigBuilder {
             batch_timeout: self.batch_timeout,
             batch_size: self.batch_size,
             preferred_batch_sizes: self.preferred_batch_sizes.clone().unwrap_or_default(),
+            max_batch_weight: self.max_batch_weight,
             pool_size: self.pool_size,
             queue_size: self.queue_size.unwrap_or(self.batch_size),
             worker_start_retries: self.worker_start_retries,
@@ -313,11 +352,13 @@ impl BatcherConfigBuilder {
     }
 }
 
+/// Scoped down configurations that inform how batches are derived.
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct InnerConfig {
     pub(crate) timeout: Duration,
     pub(crate) batch_size: u32,
     pub(crate) preferred_batch_sizes: PreferredBatchSizes,
+    pub(crate) max_batch_weight: u64,
 }
 
 impl From<BatcherConfig> for InnerConfig {
@@ -326,14 +367,15 @@ impl From<BatcherConfig> for InnerConfig {
             batch_timeout: timeout,
             batch_size,
             preferred_batch_sizes,
+            max_batch_weight,
             ..
         } = conf;
-        // Already checked by `BatcherConfig::validate` in `get_batcher`.
         let preferred_batch_sizes = PreferredBatchSizes::new(preferred_batch_sizes);
         InnerConfig {
             timeout,
             batch_size: batch_size.into(),
             preferred_batch_sizes,
+            max_batch_weight: max_batch_weight.get(),
         }
     }
 }

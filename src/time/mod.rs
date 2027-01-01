@@ -10,15 +10,18 @@ const ONE_YEAR: Duration = Duration::from_secs(24 * 60 * 60 * 365);
 /// Tracks when the oldest request in the current batch arrived, so the batch's deadline is
 /// `anchor + batch_timeout`, and, for each preferred size, when the first request after it
 /// arrived. After a split at a preferred size, that request is the oldest one left over, so its
-/// arrival becomes the leftover batch's anchor.
+/// arrival becomes the leftover batch's anchor. After a weight spill, the one request held back
+/// was the one just received, so the next batch starts from now, as with an empty buffer.
 ///
 /// Slot `i` always belongs to preferred size `i`, and only holds a value recorded in the current
 /// batch while bit `i` of `recorded` is set.
 ///
-/// The deadline is never later than the oldest request's true deadline. It is exact for a batch
-/// that started empty, and for a split at a size the batch grew past. A split at a size a leftover
-/// batch already started above was never recorded, so the anchor stays on an older request and
-/// the deadline is early by the gap between them.
+/// The deadline is exact for a batch that started empty, and for a split at a size the batch grew
+/// past. A split at a size a leftover batch already started above was never recorded, so the
+/// anchor stays on an older request and the deadline is early by the gap between them. The one
+/// exception to "never late" is a weight spill: the anchor is read from the clock just after the
+/// held-back request is handled, not when it was received, so the deadline is late by the time
+/// one push takes to handle, well under a microsecond.
 pub(crate) struct BatchTimes {
     /// Arrival of the oldest request in the current batch.
     anchor: Instant,
@@ -43,13 +46,14 @@ impl BatchTimes {
         }
     }
 
-    /// Starts a new batch from an empty buffer.
+    /// Starts a new batch whose first request arrived just now: either the first request into an
+    /// empty buffer, or the request held back by a weight spill, which is the one just received.
     #[inline]
     pub(crate) fn start(&mut self) {
         self.start_from_instant(Instant::now());
     }
 
-    /// Starts a new batch from an empty buffer, whose first request arrived at `now`.
+    /// Starts a new batch whose first request arrived at `now`.
     #[inline]
     fn start_from_instant(&mut self, now: Instant) {
         self.anchor = now;

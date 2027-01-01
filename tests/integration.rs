@@ -4,7 +4,7 @@ use batchinf::{
     get_batcher,
 };
 use std::{
-    num::{NonZeroU8, NonZeroU32, NonZeroUsize},
+    num::{NonZeroU8, NonZeroU32, NonZeroU64, NonZeroUsize},
     sync::{
         Arc,
         atomic::AtomicBool,
@@ -1066,17 +1066,12 @@ async fn test_non_send_non_clone_predictor() {
 }
 
 /// Polls `worker_status(idx)` until its predictor reaches `want`, or gives up after `limit`.
-async fn wait_for_predictor_status<I, O, E>(
-    batcher: &Batchinf<I, O, E>,
+async fn wait_for_predictor_status<P: Predictor>(
+    batcher: &Batchinf<P>,
     idx: usize,
     want: PredictorStatus,
     limit: Duration,
-) -> bool
-where
-    I: Send + 'static,
-    O: Send + 'static,
-    E: std::error::Error + Send + Sync + 'static,
-{
+) -> bool {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if batcher.worker_status(idx).unwrap().predictor_status == want {
@@ -2125,6 +2120,15 @@ async fn test_blocking_predict_panics_in_async_context() {
     let _ = batcher.blocking_try_predict(1);
 }
 
+// `Predictor` stays usable as a trait object: `input_weight` has no `self`, so without its
+// `where Self: Sized` this would not compile. Calling `predict_batch` through `dyn` still works.
+#[test]
+fn test_predictor_is_dyn_compatible() {
+    let mut boxed: Box<dyn Predictor<Input = u64, Output = u64, Error = TestError>> =
+        Box::new(EchoPredictor);
+    assert_eq!(boxed.predict_batch(vec![1, 2]).unwrap(), vec![1, 2]);
+}
+
 // The builder takes the two required settings and fills in documented defaults for the rest.
 #[test]
 fn test_config_builder_defaults() {
@@ -2161,6 +2165,15 @@ fn test_config_builder_defaults() {
         BatcherConfig::DEFAULT_METRICS_QUEUE_SIZE
     );
     assert_eq!(config.metrics_queue_size.get(), 1024);
+    assert_eq!(
+        config.max_batch_weight,
+        BatcherConfig::DEFAULT_MAX_BATCH_WEIGHT
+    );
+    assert_eq!(
+        config.max_batch_weight.get(),
+        u64::MAX,
+        "batches should have no weight limit in practice by default"
+    );
     assert!(
         config.preferred_batch_sizes.is_empty(),
         "there should be no preferred batch sizes by default"
@@ -2179,6 +2192,7 @@ fn test_config_builder_overrides() {
         .max_worker_retry_wait(Duration::from_millis(70))
         .startup_timeout(Duration::from_secs(9))
         .metrics_queue_size(NonZeroUsize::new(4096).unwrap())
+        .max_batch_weight(NonZeroU64::new(1 << 20).unwrap())
         .build();
 
     assert_eq!(config.batch_size.get(), 8);
@@ -2190,6 +2204,7 @@ fn test_config_builder_overrides() {
     assert_eq!(config.max_worker_retry_wait, Duration::from_millis(70));
     assert_eq!(config.startup_timeout, Duration::from_secs(9));
     assert_eq!(config.metrics_queue_size.get(), 4096);
+    assert_eq!(config.max_batch_weight.get(), 1 << 20);
 }
 
 // The builder's methods do not consume it: it can be configured step by step from a variable,
@@ -2895,7 +2910,7 @@ async fn jammable_batcher<P>(
     factory: Arc<dyn Fn(u8) -> Result<P, TestError> + Send + Sync>,
     batch_size: u32,
     metrics: &Arc<JamOnFirstTimeout>,
-) -> Batchinf<u64, u64, TestError>
+) -> Batchinf<P>
 where
     P: Predictor<Input = u64, Output = u64, Error = TestError> + 'static,
 {
@@ -4335,5 +4350,193 @@ async fn test_queue_duration_covers_the_wait_including_cancelled_requests() {
             .all(|(_, queued)| *queued >= Duration::from_millis(280)
                 && *queued <= Duration::from_millis(500)),
         "each request should report about the batch timeout of waiting: {entries:?}"
+    );
+}
+
+/// Echoes its input, and uses each input's value as its weight.
+#[derive(Clone)]
+struct WeightedEchoPredictor;
+
+impl Predictor for WeightedEchoPredictor {
+    type Input = u64;
+    type Output = u64;
+    type Error = TestError;
+
+    fn predict_batch(&mut self, inp: Vec<u64>) -> Result<Vec<u64>, TestError> {
+        Ok(inp)
+    }
+
+    fn input_weight(inp: &u64) -> u64 {
+        *inp
+    }
+}
+
+/// A single-worker batcher with a weight limit, reporting its batch triggers to `triggers`.
+async fn weighted_batcher(
+    batch_size: u32,
+    timeout_ms: u64,
+    max_batch_weight: u64,
+    triggers: &Arc<TriggerLog>,
+) -> Batchinf<WeightedEchoPredictor> {
+    get_batcher(
+        factory(WeightedEchoPredictor),
+        config_builder(batch_size, timeout_ms, 1)
+            .max_batch_weight(NonZeroU64::new(max_batch_weight).unwrap())
+            .metrics(triggers.clone())
+            .build(),
+    )
+    .await
+    .unwrap()
+}
+
+/// Sends each weight as a request, 5ms apart so they reach the worker in order, and returns the
+/// handles in the same order.
+async fn send_weights(
+    batcher: &Batchinf<WeightedEchoPredictor>,
+    weights: &[u64],
+) -> Vec<tokio::task::JoinHandle<(u64, Result<u64, BatchinfError<TestError>>)>> {
+    let mut handles = Vec::with_capacity(weights.len());
+    for &weight in weights {
+        let b = batcher.clone();
+        handles.push(tokio::spawn(
+            async move { (weight, b.predict(weight).await) },
+        ));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    handles
+}
+
+/// Waits for `count` batch triggers to be reported, then returns them.
+async fn wait_for_triggers(triggers: &TriggerLog, count: usize) -> Vec<(usize, BatchTrigger)> {
+    wait_for_metric(|| triggers.0.lock().unwrap().len(), count).await;
+    triggers.0.lock().unwrap().clone()
+}
+
+// The weight limit is checked before capacity. With weights 3, 3, 3 and 5 against a limit of 10,
+// the fourth request fills the batch to `batch_size` but takes the total to 14. It is held back,
+// the first three go out on their own, and the held-back request goes out later by timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_request_over_the_weight_limit_is_held_back_even_at_capacity() {
+    let triggers = Arc::new(TriggerLog::default());
+    let batcher = weighted_batcher(4, 300, 10, &triggers).await;
+
+    let handles = send_weights(&batcher, &[3, 3, 3, 5]).await;
+    let results = tokio::time::timeout(Duration::from_secs(2), join(handles))
+        .await
+        .expect("every request should be served");
+    assert!(
+        results.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
+        "every request should be served: {results:?}"
+    );
+
+    let log = wait_for_triggers(&triggers, 2).await;
+    assert!(
+        matches!(
+            log.as_slice(),
+            [(3, BatchTrigger::MaxWeight), (1, BatchTrigger::Timeout)]
+        ),
+        "the three that fit should go out by weight, then the held-back one by timeout: {log:?}"
+    );
+}
+
+// A request held back by the weight limit starts the next batch, so its batch timeout counts
+// from its own arrival, not from the start of the batch it was held back from. Here it arrives
+// 150ms into a 300ms batch, so it waits about 300ms more; counting from the old batch's start
+// would send it after about 150ms.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_held_back_request_waits_its_own_batch_timeout() {
+    let triggers = Arc::new(TriggerLog::default());
+    let timeout = Duration::from_millis(300);
+    let batcher = weighted_batcher(8, timeout.as_millis() as u64, 10, &triggers).await;
+
+    let first = send_weights(&batcher, &[3, 3, 3]).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let sent = Instant::now();
+    let held_back = send_weights(&batcher, &[5]).await;
+
+    let first = join(first).await;
+    assert!(
+        first.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
+        "the requests that fit should be served: {first:?}"
+    );
+    let held_back = tokio::time::timeout(Duration::from_secs(2), join(held_back))
+        .await
+        .expect("the held-back request should be served");
+    let waited = sent.elapsed();
+    assert!(
+        matches!(held_back.as_slice(), [(5, Ok(5))]),
+        "the held-back request should be served: {held_back:?}"
+    );
+    assert!(
+        waited >= timeout - Duration::from_millis(50),
+        "the held-back request should wait its own {timeout:?} batch timeout, but was served \
+         after {waited:?}"
+    );
+
+    let log = wait_for_triggers(&triggers, 2).await;
+    assert!(
+        matches!(
+            log.as_slice(),
+            [(3, BatchTrigger::MaxWeight), (1, BatchTrigger::Timeout)]
+        ),
+        "{log:?}"
+    );
+}
+
+// With two requests, a weight spill sends only the first. A request heavier than the limit on its
+// own is not rejected: it goes out alone. Here 12 is over the limit of 10 by itself, and the
+// second request is held back rather than sent with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_weight_spill_of_two_requests_sends_only_the_first() {
+    let triggers = Arc::new(TriggerLog::default());
+    let batcher = weighted_batcher(8, 300, 10, &triggers).await;
+
+    let handles = send_weights(&batcher, &[12, 5]).await;
+    let results = tokio::time::timeout(Duration::from_secs(2), join(handles))
+        .await
+        .expect("every request should be served");
+    assert!(
+        results.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
+        "both requests should be served, the heavy one included: {results:?}"
+    );
+
+    let log = wait_for_triggers(&triggers, 2).await;
+    assert!(
+        matches!(
+            log.as_slice(),
+            [(1, BatchTrigger::MaxWeight), (1, BatchTrigger::Timeout)]
+        ),
+        "the heavy request should go out alone, and the second one by timeout: {log:?}"
+    );
+}
+
+// Reaching the weight limit exactly does not send the batch: only going over it does. Weights 4
+// and 6 total exactly 10, so the batch keeps waiting and goes out whole at its timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_batch_exactly_at_the_weight_limit_waits_for_its_timeout() {
+    let triggers = Arc::new(TriggerLog::default());
+    let timeout = Duration::from_millis(300);
+    let batcher = weighted_batcher(8, timeout.as_millis() as u64, 10, &triggers).await;
+
+    let sent = Instant::now();
+    let handles = send_weights(&batcher, &[4, 6]).await;
+    let results = tokio::time::timeout(Duration::from_secs(2), join(handles))
+        .await
+        .expect("every request should be served");
+    let waited = sent.elapsed();
+    assert!(
+        results.iter().all(|(i, r)| matches!(r, Ok(v) if v == i)),
+        "both requests should be served: {results:?}"
+    );
+    assert!(
+        waited >= timeout - Duration::from_millis(50),
+        "a batch exactly at the limit should wait for its {timeout:?} timeout, but was served \
+         after {waited:?}"
+    );
+
+    let log = wait_for_triggers(&triggers, 1).await;
+    assert!(
+        matches!(log.as_slice(), [(2, BatchTrigger::Timeout)]),
+        "the batch should go out whole, by timeout: {log:?}"
     );
 }

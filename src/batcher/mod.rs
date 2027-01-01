@@ -1,6 +1,6 @@
 use crate::{
-    error::BatchinfError, observability::MetricsHandle, pool::WorkerPool, shutdown::ShutdownWaiter,
-    state::WorkerSnapshot, types::FunnelMessage,
+    error::BatchinfError, observability::MetricsHandle, pool::WorkerPool, predictor::Predictor,
+    shutdown::ShutdownWaiter, state::WorkerSnapshot, types::FunnelMessage,
 };
 use std::sync::Arc;
 use tokio::{
@@ -73,38 +73,21 @@ use tokio::{
 /// waiter.wait().await;
 /// # }
 /// ```
-#[derive(Debug)]
-pub struct Batchinf<Input, Output, Error>
-where
-    Input: Send + 'static,
-    Output: Send + 'static,
-    Error: std::error::Error + Send + Sync + 'static,
-{
-    inner: Arc<BatchinfInner<Input, Output, Error>>,
+pub struct Batchinf<P: Predictor> {
+    inner: Arc<BatchinfInner<P>>,
 }
 
 /// State shared by every clone of a [`Batchinf`]. Dropping the last clone drops the pool, which
 /// closes every worker's request channel and starts shutdown.
-#[derive(Debug)]
-struct BatchinfInner<Input, Output, Error>
-where
-    Input: Send + 'static,
-    Output: Send + 'static,
-    Error: std::error::Error + Send + Sync + 'static,
-{
-    pool: WorkerPool<Input, Output, Error>,
+struct BatchinfInner<P: Predictor> {
+    pool: WorkerPool<P::Input, P::Output, P::Error>,
     obs: MetricsHandle,
     // Only the receiver is kept here, so a `ShutdownWaiter` cloned from it never keeps the pool
     // alive.
     shutdown_rx: watch::Receiver<()>,
 }
 
-impl<Input, Output, Error> Clone for Batchinf<Input, Output, Error>
-where
-    Input: Send + 'static,
-    Output: Send + 'static,
-    Error: std::error::Error + Send + Sync + 'static,
-{
+impl<P: Predictor> Clone for Batchinf<P> {
     fn clone(&self) -> Self {
         Batchinf {
             inner: Arc::clone(&self.inner),
@@ -112,14 +95,21 @@ where
     }
 }
 
-impl<Input, Output, Error> Batchinf<Input, Output, Error>
-where
-    Input: Send + 'static,
-    Output: Send + 'static,
-    Error: std::error::Error + Send + Sync + 'static,
-{
+// Written by hand rather than derived: a derive would require `P: Debug`, and through the pool
+// `P::Input: Debug` and `P::Output: Debug` too, which predictors and their types often are not.
+// This keeps `#[derive(Debug)]` working on any user type that holds a `Batchinf`. It shows each
+// worker's state, the same snapshot `pool_status` returns.
+impl<P: Predictor> std::fmt::Debug for Batchinf<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Batchinf")
+            .field("workers", &self.pool_status())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: Predictor> Batchinf<P> {
     pub(crate) fn new(
-        pool: WorkerPool<Input, Output, Error>,
+        pool: WorkerPool<P::Input, P::Output, P::Error>,
         obs: MetricsHandle,
         shutdown_rx: watch::Receiver<()>,
     ) -> Self {
@@ -152,9 +142,11 @@ where
     /// - [`BatchinfError::InternalError`] — the predictor panicked on this request's batch, or
     ///   panicked or died while the request was queued, or the worker exited before returning a
     ///   result.
-    pub async fn try_predict(&self, input: Input) -> Result<Output, BatchinfError<Error>> {
-        let (tx, rx) = oneshot_channel::<Result<Output, BatchinfError<Error>>>();
-        self.inner.pool.push(FunnelMessage::new(input, tx))?;
+    pub async fn try_predict(&self, input: P::Input) -> Result<P::Output, BatchinfError<P::Error>> {
+        let (tx, rx) = oneshot_channel::<Result<P::Output, BatchinfError<P::Error>>>();
+        let weight = P::input_weight(&input);
+        let msg = FunnelMessage::new(input, tx, weight);
+        self.inner.pool.push(msg)?;
         rx.await?
     }
 
@@ -182,9 +174,10 @@ where
     /// - [`BatchinfError::InternalError`] — the predictor panicked on this request's batch, or
     ///   panicked or died while the request was queued, or the worker exited before returning a
     ///   result.
-    pub async fn predict(&self, input: Input) -> Result<Output, BatchinfError<Error>> {
-        let (tx, rx) = oneshot_channel::<Result<Output, BatchinfError<Error>>>();
-        let mut msg = FunnelMessage::new(input, tx);
+    pub async fn predict(&self, input: P::Input) -> Result<P::Output, BatchinfError<P::Error>> {
+        let (tx, rx) = oneshot_channel::<Result<P::Output, BatchinfError<P::Error>>>();
+        let weight = P::input_weight(&input);
+        let mut msg = FunnelMessage::new(input, tx, weight);
         msg = match self.inner.pool.try_push(msg) {
             Ok(_) => return rx.await?,
             Err((msg, BatchinfError::QueueFullError)) => msg,
@@ -219,9 +212,14 @@ where
     /// Panics if called from within an asynchronous execution context, such as inside an async
     /// function running on a Tokio runtime. Use [`predict`](Batchinf::predict) or
     /// [`try_predict`](Batchinf::try_predict) there instead.
-    pub fn blocking_try_predict(&self, input: Input) -> Result<Output, BatchinfError<Error>> {
-        let (tx, rx) = oneshot_channel::<Result<Output, BatchinfError<Error>>>();
-        self.inner.pool.push(FunnelMessage::new(input, tx))?;
+    pub fn blocking_try_predict(
+        &self,
+        input: P::Input,
+    ) -> Result<P::Output, BatchinfError<P::Error>> {
+        let (tx, rx) = oneshot_channel::<Result<P::Output, BatchinfError<P::Error>>>();
+        let weight = P::input_weight(&input);
+        let msg = FunnelMessage::new(input, tx, weight);
+        self.inner.pool.push(msg)?;
         rx.blocking_recv()?
     }
 
@@ -238,9 +236,9 @@ where
     /// timeout.
     pub async fn predict_with_timeout(
         &self,
-        input: Input,
+        input: P::Input,
         timeout: Duration,
-    ) -> Result<Output, BatchinfError<Error>> {
+    ) -> Result<P::Output, BatchinfError<P::Error>> {
         select! {
             res = self.predict(input) => res,
             _ = sleep(timeout) => {

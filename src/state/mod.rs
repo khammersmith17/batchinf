@@ -1,11 +1,7 @@
-use crate::{
-    config::InnerConfig,
-    types::{FunnelMessage, PreferredBatchSizes},
-};
+use crate::types::FunnelMessage;
 use std::{
     sync::Arc,
     sync::atomic::{AtomicU8, AtomicU64, Ordering},
-    time::Duration,
 };
 use tokio::sync::mpsc::{Sender, error::TrySendError};
 
@@ -155,18 +151,20 @@ struct WorkerStateInner {
     // Maps to PredictorStatus codes.
     // MSB stores the idle flag, idle determines if a predictor is waiting for work.
     predictor_state: AtomicU8,
-    config: InnerConfig,
+    // The only setting the router needs, to check for room in the batch. The accumulator-only
+    // settings live in its `InferenceWorker`, not in this shared state.
+    batch_size: u32,
 }
 
 impl WorkerStateInner {
     #[inline]
-    fn new(config: InnerConfig) -> WorkerStateInner {
+    fn new(batch_size: u32) -> WorkerStateInner {
         WorkerStateInner {
             worker_state: AtomicU64::new(0_u64),
             // Set idle at start.
             // State bits are Self::Alive, idle flag is set.
             predictor_state: AtomicU8::new(PREDICTOR_IDLE_MASK),
-            config,
+            batch_size,
         }
     }
 
@@ -287,7 +285,7 @@ impl WorkerStateInner {
         let snapshot = self.snapshot();
         snapshot.worker_status == WorkerStatus::Waiting
             && snapshot.predictor_status == PredictorStatus::Alive
-            && snapshot.batch_len < self.config.batch_size
+            && snapshot.batch_len < self.batch_size
     }
 
     /// Determines if a worker can accept work soon, as a fallback.
@@ -305,11 +303,6 @@ impl WorkerStateInner {
     #[inline]
     pub(crate) fn is_rebuilding(&self) -> bool {
         self.snapshot().predictor_status == PredictorStatus::Rebuilding
-    }
-
-    #[inline]
-    fn preferred_batch_sizes(&self) -> &PreferredBatchSizes {
-        &self.config.preferred_batch_sizes
     }
 }
 
@@ -330,20 +323,10 @@ impl Clone for WorkerState {
 // Delegate to the inner methods.
 impl WorkerState {
     #[inline]
-    pub(crate) fn new(config: InnerConfig) -> WorkerState {
-        let inner = Arc::new(WorkerStateInner::new(config));
+    pub(crate) fn new(batch_size: u32) -> WorkerState {
+        let inner = Arc::new(WorkerStateInner::new(batch_size));
 
         WorkerState { inner }
-    }
-
-    #[inline]
-    pub(crate) fn batch_size(&self) -> u32 {
-        self.inner.config.batch_size
-    }
-
-    #[inline]
-    pub(crate) fn timeout(&self) -> Duration {
-        self.inner.config.timeout
     }
 
     #[inline]
@@ -405,11 +388,6 @@ impl WorkerState {
     #[inline]
     pub(crate) fn is_rebuilding(&self) -> bool {
         self.inner.is_rebuilding()
-    }
-
-    #[inline]
-    pub(crate) fn preferred_batch_sizes(&self) -> &PreferredBatchSizes {
-        self.inner.preferred_batch_sizes()
     }
 
     /// Get a snapshot of the worker state.

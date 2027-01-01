@@ -90,7 +90,7 @@ struct PredictResponse {
 
 #[derive(Clone)]
 struct AppState {
-    batcher: Batchinf<Vec<f32>, f32, Infallible>,
+    batcher: Batchinf<SimulatedModel>,
     unbatched: Device,
 }
 

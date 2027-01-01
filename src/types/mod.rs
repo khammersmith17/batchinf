@@ -42,6 +42,7 @@ pub(crate) struct FunnelMessage<Input, Output, Error: Send + Sync + std::error::
     pub(crate) input: Input,
     pub(crate) tx: OneshotSender<Result<Output, BatchinfError<Error>>>,
     pub(crate) queue_ts: Instant,
+    pub(crate) weight: u64,
 }
 
 impl<Input, Output, Error: Send + Sync + std::error::Error + 'static>
@@ -51,11 +52,13 @@ impl<Input, Output, Error: Send + Sync + std::error::Error + 'static>
     pub(crate) fn new(
         input: Input,
         tx: OneshotSender<Result<Output, BatchinfError<Error>>>,
+        weight: u64,
     ) -> FunnelMessage<Input, Output, Error> {
         FunnelMessage {
             input,
             tx,
             queue_ts: Instant::now(),
+            weight,
         }
     }
 }

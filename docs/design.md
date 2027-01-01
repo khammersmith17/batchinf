@@ -92,7 +92,7 @@ pub enum StartupError<E> {     // Returned by get_batcher.
 
 ## Public handle
 
-`Batchinf<Input, Output, Error>` wraps a single `Arc<BatchinfInner>` holding the pool, the metrics hook and the shutdown receiver, so a clone is cheap. 
+`Batchinf<P: Predictor>` wraps a single `Arc<BatchinfInner<P>>` holding the pool, the metrics hook and the shutdown receiver, so a clone is cheap. It is generic over the predictor type, not just its `Input`, `Output` and `Error`, so a request can be weighed with `P::input_weight` on the caller's side. Only `P`'s associated types are stored, never a `P`, so the handle is `Send + Sync` even when the predictor is not. `Clone` and `Debug` are written by hand, since derives would require `P: Clone` and `P: Debug`; `Debug` prints each worker's snapshot.
 
 - `predict(input)` — queues the request and awaits the result. If every queue is full it waits for room and never returns `QueueFullError`.
 - `try_predict(input)` / `blocking_try_predict(input)` — fail fast with `QueueFullError` instead of waiting.

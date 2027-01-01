@@ -46,6 +46,7 @@ type WorkerRefPairs<P> = (
 
 fn init_worker_ref_pairs<P: Predictor + 'static>(
     state: &[WorkerState],
+    config: InnerConfig,
     channel_size: usize,
     obs: &observability::MetricsHandle,
     signal: &Arc<Notify>,
@@ -55,7 +56,9 @@ fn init_worker_ref_pairs<P: Predictor + 'static>(
     for (i, worker) in state.iter().enumerate() {
         let (tx, rx) = channel::<FunnelMessage<P::Input, P::Output, P::Error>>(channel_size);
         let obs = obs.clone();
-        let inf_worker = InferenceWorker::new(worker.clone(), obs, i as u8, Arc::clone(signal));
+        // Each accumulator owns its copy of the batching settings.
+        let inf_worker =
+            InferenceWorker::new(worker.clone(), config, obs, i as u8, Arc::clone(signal));
         let worker_ref = WorkerRef::new(worker.clone(), tx);
         inf_workers.push((inf_worker, rx));
         worker_refs.push(worker_ref);
@@ -142,7 +145,7 @@ async fn collect_acks<E>(
 pub async fn get_batcher<P: Predictor + 'static, E: std::fmt::Debug + Send + 'static>(
     predictor_factory: PredictorFactory<P, E>,
     config: BatcherConfig,
-) -> Result<Batchinf<P::Input, P::Output, P::Error>, StartupError<E>> {
+) -> Result<Batchinf<P>, StartupError<E>> {
     // Assert that input and output are not ZST at compile time. This will break in the accumulator and predictor
     // threads.
     const {
@@ -173,11 +176,19 @@ pub async fn get_batcher<P: Predictor + 'static, E: std::fmt::Debug + Send + 'st
     };
     let startup_timeout = config.startup_timeout;
     let config: InnerConfig = config.into();
-    let workers: Vec<WorkerState> = (0..pool_size).map(|_| WorkerState::new(config)).collect();
+    // The shared state holds only what the router reads: `batch_size`.
+    let workers: Vec<WorkerState> = (0..pool_size)
+        .map(|_| WorkerState::new(config.batch_size))
+        .collect();
     let signal = Arc::new(Notify::new());
 
-    let (inf_workers, worker_refs) =
-        init_worker_ref_pairs::<P>(&workers, channel_size as usize, &observability, &signal);
+    let (inf_workers, worker_refs) = init_worker_ref_pairs::<P>(
+        &workers,
+        config,
+        channel_size as usize,
+        &observability,
+        &signal,
+    );
 
     let pool: WorkerPool<P::Input, P::Output, P::Error> =
         WorkerPool::new(worker_refs, Arc::clone(&signal));
